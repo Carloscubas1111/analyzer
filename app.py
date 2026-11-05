@@ -24,6 +24,7 @@ LIGAS = {
     "SA":  "Serie A",
     "FL1": "Ligue 1",
     "CL":  "Champions League",
+    "BSA": "Brasileirão",
 }
 
 DECAY = 0.90
