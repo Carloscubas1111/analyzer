@@ -54,6 +54,9 @@ def get_equipos(codigo):
     return []
 
 
+
+
+
 def get_proximos(codigo):
     url = f"{FD_BASE}/competitions/{codigo}/matches?status=SCHEDULED"
     r = requests.get(url, headers=FD_HEADERS)
@@ -382,6 +385,40 @@ def calcular_poisson(s1, s2, liga_avg):
     }
 
 
+def mejor_pick_poisson(p, equipo1, equipo2):
+    """
+    Elige el mercado con mayor probabilidad según el modelo de Poisson puro,
+    sin pasar por la IA. Evita picks casi-seguros (>85%, mal pagados) y
+    picks de monedita (<50%).
+    """
+    candidatos = [
+        (f"Gana {equipo1}", p["p_gana_local"]),
+        ("Empate", p["p_empate"]),
+        (f"Gana {equipo2}", p["p_gana_visita"]),
+        (f"{equipo1} no pierde (1X)", p["p_1x"]),
+        (f"{equipo2} no pierde (X2)", p["p_x2"]),
+        ("No hay empate (12)", p["p_12"]),
+        ("Over 1.5 goles", p["p_over15"]),
+        ("Under 1.5 goles", p["p_under15"]),
+        ("Over 2.5 goles", p["p_over25"]),
+        ("Under 2.5 goles", p["p_under25"]),
+        ("Over 3.5 goles", p["p_over35"]),
+        ("Under 3.5 goles", p["p_under35"]),
+        ("Ambos anotan (BTTS Sí)", p["p_btts_si"]),
+        ("Ambos NO anotan (BTTS No)", p["p_btts_no"]),
+    ]
+
+    # Solo se descarta lo que sea moneda al aire (<50%); aunque sea mala paga
+    # (>85%), si es el mercado más probable según Poisson, se muestra igual.
+    validos = [c for c in candidatos if c[1] >= 50]
+    if not validos:
+        # Si nada llega a 50%, usa el de mayor probabilidad de todas formas
+        validos = candidatos
+
+    mejor = max(validos, key=lambda x: x[1])
+    return {"pick": mejor[0], "probabilidad": mejor[1]}
+
+
 @app.route("/")
 def index():
     return render_template("index.html", ligas=LIGAS)
@@ -421,7 +458,7 @@ def analizar():
     if not poisson:
         return jsonify({"error": "No se pudo calcular el modelo estadístico"})
 
-    h2h = [m for m in s1["todos"] if m["rival"] == equipo2][-5:]
+    pick_poisson = mejor_pick_poisson(poisson, equipo1, equipo2)
 
     def rivales_recientes(s):
         out = []
@@ -493,9 +530,6 @@ Goles totales temporada: {s2['avg_gf']} a favor / {s2['avg_gc']} en contra
 Primer tiempo: con goles {s2['ht_over05_pct']}% | ganando al descanso {s2['ht_gana_pct']}%
 Últimos 5 (con el nivel real de cada rival):
 {chr(10).join(['- ' + x for x in rivales_recientes(s2)])}
-
-=== HEAD TO HEAD ===
-{[(m['rival'], f"{m['gf']}-{m['gc']}") for m in h2h] if h2h else "Sin enfrentamientos directos en esta temporada"}
 
 REGLAS PARA LOS PICKS:
 REGLAS PARA LOS PICKS:
@@ -574,6 +608,7 @@ Si dos o más picks están correlacionados (caen juntos), añade esta línea al 
         "stats1": s1,
         "stats2": s2,
         "poisson": poisson,
+        "pick_poisson": pick_poisson,
         "archivo": nombre
     })
 

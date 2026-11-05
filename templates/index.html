@@ -149,6 +149,14 @@
         .score-pct { font-size: 0.7rem; color: rgba(255,255,255,0.4); margin-top: 3px; }
         .score-chip.top .score-pct { color: #00c864; }
 
+        .pick-destacado { background: linear-gradient(135deg, rgba(0,200,100,0.14), rgba(0,160,255,0.08));
+            border: 1px solid rgba(0,200,100,0.35); border-radius: 16px; padding: 20px 25px;
+            margin-bottom: 25px; text-align: center; }
+        .pick-destacado-label { font-size: 0.7rem; font-weight: 700; color: rgba(255,255,255,0.5);
+            text-transform: uppercase; letter-spacing: 2px; margin-bottom: 8px; }
+        .pick-destacado-valor { font-size: 1.4rem; font-weight: 900; color: #00c864; }
+        .pick-destacado-prob { font-size: 0.85rem; color: rgba(255,255,255,0.6); margin-top: 4px; }
+
         @media (max-width: 768px) {
             .equipos-row { grid-template-columns: 1fr; }
             .vs-badge { padding-top: 0; }
@@ -246,6 +254,11 @@
 
             <div class="section-title">Modelo estadístico (Poisson)</div>
             <div class="poisson-section">
+                <div class="pick-destacado" id="pickDestacado" style="display:none">
+                    <div class="pick-destacado-label">🎯 Mejor pick según el modelo de Poisson</div>
+                    <div class="pick-destacado-valor" id="pickDestacadoValor"></div>
+                    <div class="pick-destacado-prob" id="pickDestacadoProb"></div>
+                </div>
                 <div class="xg-row">
                     <div class="xg-box">
                         <div class="xg-team" id="xgName1"></div>
@@ -415,6 +428,13 @@
             };
             renderForm(s1.ultimos5, 'form1');
             renderForm(s2.ultimos5, 'form2');
+
+            const pp = data.pick_poisson;
+            if (pp) {
+                document.getElementById('pickDestacado').style.display = 'block';
+                document.getElementById('pickDestacadoValor').textContent = pp.pick;
+                document.getElementById('pickDestacadoProb').textContent = `Probabilidad: ${pp.probabilidad}%`;
+            }
 
             const p = data.poisson;
             if (p) {
