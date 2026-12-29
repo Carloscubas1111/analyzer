@@ -164,15 +164,24 @@ def test_forma_reciente_bien_contada(ligas):
 
 
 # --- bot ---
+def pedir(texto):
+    return bot.responder(texto)[0]
+
+
 class TgFalso:
     def __init__(self):
-        self.enviados = []
+        self.enviados, self.editados, self.llamadas = [], [], []
 
-    def llamar(self, *a, **k):
-        pass
+    def llamar(self, metodo, **k):
+        self.llamadas.append((metodo, k))
 
-    def enviar(self, chat, html):
+    def enviar(self, chat, html, boton=None):
         self.enviados.append(html)
+        self.boton = boton
+        return {"message_id": 500}
+
+    def editar(self, chat, mensaje, html, boton):
+        self.editados.append((mensaje, html, boton))
 
 
 def msg(uid, texto="/start", tipo="private"):
@@ -191,14 +200,14 @@ def test_solo_responde_al_usuario():
 def test_respuesta_completa(ligas, monkeypatch):
     monkeypatch.setattr(datos, "get_todas_las_ligas", lambda: (ligas, ["SA"]))
     monkeypatch.setattr(bot, "explicar", lambda a: explicar(a, lambda h: {}))
-    r = bot.responder("Arsenal vs Chelsea 1=2.10 over=1.5")
+    r = pedir("Arsenal vs Chelsea 1=2.10 over=1.5")
     assert all(x in r for x in ("Arsenal FC vs Chelsea FC", "valor esperado", "BTTS", "fuente: goles", "Serie A", "Picks guardados"))
-    assert "casi siempre" in bot.responder("Arsenal vs Chelsea 1=50")
-    assert "casi siempre" not in bot.responder("Arsenal vs Chelsea 1=1.01")
-    assert "&lt;b&gt;" in bot.responder("<b>x vs Chelsea")
-    assert "No guardado" in bot.responder("Chelsea vs Arsenal")
+    assert "casi siempre" in pedir("Arsenal vs Chelsea 1=50")
+    assert "casi siempre" not in pedir("Arsenal vs Chelsea 1=1.01")
+    assert "&lt;b&gt;" in pedir("<b>x vs Chelsea")
+    assert "No guardado" in pedir("Chelsea vs Arsenal")
     monkeypatch.setattr(datos, "get_todas_las_ligas", lambda: ({}, list(datos.LIGAS)))
-    assert "no responde" in bot.responder("Arsenal vs Chelsea")
+    assert "no responde" in pedir("Arsenal vs Chelsea")
 
 
 def test_error_interno_no_tumba_el_bot(monkeypatch):
@@ -320,7 +329,7 @@ def test_anulado_no_cuenta(ligas):
     assert registro.actualizar_resultados(_jugado(None, None, "CANCELLED")) == 3
     h = registro.historial()
     assert h["anulados"] == 3 and h["total"]["n"] == 0
-    assert "Aún no hay" in bot.responder("/historial@mibot")
+    assert "Aún no hay" in pedir("/historial@mibot")
 
 
 def test_fallo_al_guardar_no_impide_responder(ligas, monkeypatch, tmp_path):
@@ -335,3 +344,31 @@ def test_dixon_coles(monkeypatch):
     assert dc["p_empate"] > puro["p_empate"] and dc["p_btts_si"] > puro["p_btts_si"]
     assert dc["p_over25"] == puro["p_over25"]  # solo reparte entre marcadores de hasta 2 goles
     assert dc["p_gana_local"] + dc["p_empate"] + dc["p_gana_visita"] == pytest.approx(100, abs=0.2)
+
+
+# --- boton de resumir ---
+def _pulsar(uid, accion, mensaje=500):
+    return {"update_id": 2, "callback_query": {"id": "q", "from": {"id": uid}, "data": accion, "message": {
+        "message_id": mensaje, "chat": {"id": uid, "type": "private"}}}}
+
+
+def test_resumir_y_volver(ligas, monkeypatch):
+    monkeypatch.setattr(datos, "get_todas_las_ligas", lambda: (ligas, []))
+    monkeypatch.setattr(bot, "explicar", lambda a: explicar(a, lambda h: {}))
+    monkeypatch.setattr(bot, "_recordados", {})
+    tg = TgFalso()
+    bot.atender(tg, msg(1, "Arsenal vs Chelsea 1=2.10"), 1)
+    completo = tg.enviados[0]
+    assert tg.boton == bot.BOTON_RESUMIR
+    bot.atender(tg, _pulsar(2, "resumen"), 1)  # otro usuario
+    bot.atender(tg, _pulsar(1, "resumen", 999), 1)  # mensaje de antes de reiniciar
+    bot.atender(tg, _pulsar(1, "otra"), 1)
+    assert tg.editados == []
+    bot.atender(tg, _pulsar(1, "resumen"), 1)
+    bot.atender(tg, _pulsar(1, "completo"), 1)
+    (_, corto, b1), (_, vuelta, b2) = tg.editados
+    assert len(corto) < len(completo) / 2 and vuelta == completo
+    assert (b1, b2) == (bot.BOTON_COMPLETO, bot.BOTON_RESUMIR)
+    assert all(f"<b>{i}. " in corto for i in (1, 2, 3)) and "valor" in corto
+    bot.atender(tg, msg(1, "/ayuda"), 1)
+    assert tg.boton is None

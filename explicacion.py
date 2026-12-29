@@ -87,3 +87,15 @@ def explicar(a, preguntar=_preguntar_groq):
                   f"{a['visitante']}.")
         salida[clave] = " ".join([inicio] + [disponibles[i] for i in ids])
     return salida
+
+
+def porque_corto(clave, a):
+    """El motivo de un pick en una linea, sin IA."""
+    l, v, p = a["hechos"]["local"], a["hechos"]["visitante"], a["poisson"]
+    if clave in ("1", "X", "2"):
+        return f"Local en casa: {l['balance_en_esa_condicion']}. Visitante fuera: {v['balance_en_esa_condicion']}."
+    if clave in ("si", "no"):
+        return (f"Goles esperados: {p['lambda_local']} - {p['lambda_visita']}. Ambos anotaron en "
+                f"{l['partidos_ambos_anotan']}/{l['partidos']} y {v['partidos_ambos_anotan']}/{v['partidos']} partidos.")
+    return (f"Se esperan {p['goles_esperados_total']} goles. Hubo más de 2.5 en "
+            f"{l['partidos_mas_de_2.5']}/{l['partidos']} y {v['partidos_mas_de_2.5']}/{v['partidos']} partidos.")
