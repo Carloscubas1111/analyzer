@@ -77,4 +77,6 @@ def analizar():
 if __name__ == "__main__":
     # Solo este PC. Para abrirla desde otro dispositivo de tu red: WEB_HOST=0.0.0.0 en .env.
     # Sin debug: el depurador de Flask permite ejecutar codigo a quien llegue a la pagina.
-    app.run(host=os.getenv("WEB_HOST", "127.0.0.1"))
+    # En Render (que define RENDER y PORT) tiene que escuchar hacia fuera para funcionar.
+    host = os.getenv("WEB_HOST") or ("0.0.0.0" if os.getenv("RENDER") else "127.0.0.1")
+    app.run(host=host, port=int(os.getenv("PORT", "5000")))
