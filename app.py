@@ -73,7 +73,7 @@ histórica de los equipos: lo único válido es lo que dicen los números de aba
 
 SOBRE LOS RATINGS:
 Están normalizados a la media de la liga (1.00 = media exacta) y ajustados por la calidad REAL ACTUAL
-de los rivales enfrentados, dando más peso a los últimos {VENTANA_RECIENTE} partidos.
+de los rivales enfrentados. Se basan sobre todo en la temporada; los últimos {VENTANA_RECIENTE} partidos pesan poco.
 Ataque > 1.00 = mete más que la media. Defensa > 1.00 = recibe más que la media (peor defensa).
 El campo "Momento" compara la forma reciente contra el nivel de temporada del propio equipo.
 Un club de nombre grande en estado "En crisis" NO es fuerte ahora: trátalo por sus números actuales.

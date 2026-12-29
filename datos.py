@@ -6,6 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from dotenv import load_dotenv
 
+from modelo import goles_90
+
 load_dotenv()
 
 FOOTBALL_DATA_KEY = os.getenv("FOOTBALL_API_KEY")
@@ -59,8 +61,7 @@ def get_proximos(codigo):
 def build_team_matches(matches):
     teams = {}
     for m in matches:
-        hg = m["score"]["fullTime"]["home"]
-        ag = m["score"]["fullTime"]["away"]
+        hg, ag = goles_90(m)
         if hg is None or ag is None:
             continue
         home = m["homeTeam"]["name"]

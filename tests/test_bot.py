@@ -8,6 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import bot
 import datos
+import modelo
 from explicacion import explicar, frases
 from partidos import ErrorConsulta, buscar_equipo, directorio, interpretar, resolver
 from picks import analizar, elegir_picks
@@ -209,3 +210,31 @@ def test_el_token_no_se_filtra(monkeypatch):
     with pytest.raises(bot.ErrorTelegram) as e:
         tg.llamar("getMe")
     assert "SECRETO" not in str(e.value) and e.value.__suppress_context__
+
+
+# --- modelo ---
+def _stats(**k):
+    return {"partidos_local": 9, "partidos_visita": 9, "avg_gf_local": 1.5, "avg_gf_visita": 1.2,
+            "rating_ataque": 1.0, "rating_defensa": 1.0, **k}
+
+
+LIGA = {"avg_local": 1.5, "avg_visita": 1.2, "gpg": 1.35}
+
+
+def test_penales_y_prorroga_no_cuentan():
+    m = {"score": {"fullTime": {"home": 5, "away": 4}, "regularTime": {"home": 1, "away": 1}}}
+    assert modelo.goles_90(m) == (1, 1)
+    assert modelo.goles_90({"score": {"fullTime": {"home": 2, "away": 0}}}) == (2, 0)
+
+
+def test_equipos_medios_dan_la_media_de_la_liga():
+    p = modelo.calcular_poisson(_stats(), _stats(), LIGA)
+    assert (p["lambda_local"], p["lambda_visita"]) == (1.5, 1.2)
+
+
+def test_no_se_pierde_probabilidad_con_muchos_goles(monkeypatch):
+    monkeypatch.setattr(modelo, "PESO_TOTAL", 1.0)
+    p = modelo.calcular_poisson(_stats(rating_ataque=2.0, rating_defensa=2.0),
+                                _stats(rating_ataque=2.0, rating_defensa=2.0), LIGA)
+    assert p["p_gana_local"] + p["p_empate"] + p["p_gana_visita"] == pytest.approx(100, abs=0.2)
+    assert p["p_over25"] > 99

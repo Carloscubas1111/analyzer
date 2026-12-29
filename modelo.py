@@ -3,7 +3,23 @@ import math
 
 DECAY = 0.90
 VENTANA_RECIENTE = 6
-PESO_RECIENTE = 0.55
+# Los cuatro valores siguientes se calibraron con las temporadas 2023 y 2024 de las
+# cinco grandes ligas y se validaron con 2025 y 2026 (partidos no usados al calibrar).
+PESO_RECIENTE = 0.10     # peso de los ultimos partidos frente a la temporada
+PARTIDOS_LASTRE = 8.0   # regresion a la media: con n partidos el rating pesa n/(n+lastre)
+PESO_CAMPO = 0.10       # cuanto cuenta el rendimiento propio en casa/fuera
+PESO_TOTAL = 0.40        # cuanto se aleja el total de goles de la media de la liga
+MAX_GOLES = 16          # tamano de la matriz de marcadores
+
+
+def goles_90(m):
+    """
+    Marcador a los 90 minutos. En football-data 'fullTime' incluye la prorroga y los
+    penales de la tanda; 'regularTime' solo viene en esos partidos.
+    """
+    s = m["score"]
+    marcador = s.get("regularTime") or s["fullTime"]
+    return marcador["home"], marcador["away"]
 
 
 def get_liga_promedios(matches):
@@ -11,8 +27,7 @@ def get_liga_promedios(matches):
     gl = 0
     gv = 0
     for m in matches:
-        hg = m["score"]["fullTime"]["home"]
-        ag = m["score"]["fullTime"]["away"]
+        hg, ag = goles_90(m)
         if hg is None or ag is None:
             continue
         total += 1
@@ -72,9 +87,6 @@ def calc_strength_table(team_map, liga_avg, iteraciones=5):
     gpg = liga_avg["gpg"]
     strength = {t: {"ataque": 1.0, "defensa": 1.0} for t in team_map}
 
-    # Con K partidos de "lastre", un equipo con 7 jugados pesa 7/(7+K)
-    K = 5.0
-
     for _ in range(iteraciones):
         at_temp, df_temp, at_rec, df_rec = {}, {}, {}, {}
 
@@ -95,7 +107,7 @@ def calc_strength_table(team_map, liga_avg, iteraciones=5):
         for team, ms in team_map.items():
             n = len(ms)
             # peso de la evidencia: mas partidos = el rating se aleja mas de 1.0
-            shrink = n / (n + K)
+            shrink = n / (n + PARTIDOS_LASTRE)
 
             a = (1 - PESO_RECIENTE) * at_temp[team] + PESO_RECIENTE * at_rec[team]
             d = (1 - PESO_RECIENTE) * df_temp[team] + PESO_RECIENTE * df_rec[team]
@@ -242,24 +254,35 @@ def calcular_poisson(s1, s2, liga_avg):
     if base_local <= 0 or base_visita <= 0:
         return None
 
-    gpg = liga_avg["gpg"]
+    # Se compara con la media de su misma condicion: base_local y base_visita ya
+    # incluyen la ventaja de campo y no hay que contarla otra vez.
     mod_local = 1.0
     mod_visita = 1.0
-    if s1["partidos_local"] >= 3 and gpg > 0:
-        mod_local = 1 + 0.30 * ((s1["avg_gf_local"] / gpg) - 1)
-    if s2["partidos_visita"] >= 3 and gpg > 0:
-        mod_visita = 1 + 0.30 * ((s2["avg_gf_visita"] / gpg) - 1)
+    if s1["partidos_local"] >= 3:
+        mod_local = 1 + PESO_CAMPO * ((s1["avg_gf_local"] / base_local) - 1)
+    if s2["partidos_visita"] >= 3:
+        mod_visita = 1 + PESO_CAMPO * ((s2["avg_gf_visita"] / base_visita) - 1)
     mod_local = max(0.7, min(mod_local, 1.5))
     mod_visita = max(0.7, min(mod_visita, 1.5))
 
     lambda_local = s1["rating_ataque"] * s2["rating_defensa"] * base_local * mod_local
     lambda_visita = s2["rating_ataque"] * s1["rating_defensa"] * base_visita * mod_visita
 
+    # El total de goles de un partido es mucho menos predecible que quien es mejor:
+    # se acerca a la media de la liga conservando la proporcion entre ambos equipos.
+    media = base_local + base_visita
+    total = lambda_local + lambda_visita
+    factor = (media + PESO_TOTAL * (total - media)) / total
+    lambda_local *= factor
+    lambda_visita *= factor
+
     lambda_local = max(0.25, min(lambda_local, 5.0))
     lambda_visita = max(0.25, min(lambda_visita, 5.0))
 
-    N = 8
+    N = MAX_GOLES
     matriz = [[poisson_pmf(i, lambda_local) * poisson_pmf(j, lambda_visita) for j in range(N)] for i in range(N)]
+    total = sum(map(sum, matriz))
+    matriz = [[p / total for p in fila] for fila in matriz]
 
     p_local = sum(matriz[i][j] for i in range(N) for j in range(N) if i > j)
     p_empate = sum(matriz[i][i] for i in range(N))
