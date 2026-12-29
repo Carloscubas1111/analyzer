@@ -22,6 +22,11 @@ EV_SOSPECHOSO = 0.20
 CADA_CUANTO = 3600       # segundos entre revisiones de resultados
 MUESTRA_MINIMA = 100     # picks cerrados para sacar conclusiones
 
+COMANDOS = [
+    {"command": "historial", "description": "Cómo van los picks guardados"},
+    {"command": "ayuda", "description": "Cómo pedir un partido y poner cuotas"},
+]
+
 AYUDA = ("Envíame un partido y te doy un pick de 1X2, uno de ambos anotan (BTTS) y uno de Over/Under 2.5.\n\n"
          f"{FORMATO}\n\n"
          "El primer equipo es el local. Puedes dar solo algunas cuotas.\n"
@@ -197,6 +202,10 @@ def main():
         log.info("Conectado como @%s. Ctrl+C para parar.", tg.llamar("getMe")["username"])
     except ErrorTelegram as e:
         sys.exit(f"No pude conectar con Telegram: {e}")
+    try:
+        tg.llamar("setMyCommands", commands=COMANDOS)
+    except ErrorTelegram as e:
+        log.warning("No pude registrar el menú de comandos: %s", e)
     offset = 0
     proxima_revision = 0.0
     while True:
