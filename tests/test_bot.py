@@ -352,23 +352,24 @@ def _pulsar(uid, accion, mensaje=500):
         "message_id": mensaje, "chat": {"id": uid, "type": "private"}}}}
 
 
-def test_resumir_y_volver(ligas, monkeypatch):
+def test_resumen_primero_y_ver_completo(ligas, monkeypatch):
     monkeypatch.setattr(datos, "get_todas_las_ligas", lambda: (ligas, []))
     monkeypatch.setattr(bot, "explicar", lambda a: explicar(a, lambda h: {}))
     monkeypatch.setattr(bot, "_recordados", {})
     tg = TgFalso()
     bot.atender(tg, msg(1, "Arsenal vs Chelsea 1=2.10"), 1)
-    completo = tg.enviados[0]
-    assert tg.boton == bot.BOTON_RESUMIR
+    corto = tg.enviados[0]
+    assert tg.boton == bot.BOTON_COMPLETO
     bot.atender(tg, _pulsar(2, "resumen"), 1)  # otro usuario
     bot.atender(tg, _pulsar(1, "resumen", 999), 1)  # mensaje de antes de reiniciar
     bot.atender(tg, _pulsar(1, "otra"), 1)
     assert tg.editados == []
-    bot.atender(tg, _pulsar(1, "resumen"), 1)
     bot.atender(tg, _pulsar(1, "completo"), 1)
-    (_, corto, b1), (_, vuelta, b2) = tg.editados
-    assert len(corto) < len(completo) / 2 and vuelta == completo
-    assert (b1, b2) == (bot.BOTON_COMPLETO, bot.BOTON_RESUMIR)
+    bot.atender(tg, _pulsar(1, "resumen"), 1)
+    (_, completo, b1), (_, vuelta, b2) = tg.editados
+    assert len(corto) < len(completo) / 2 and vuelta == corto
+    assert (b1, b2) == (bot.BOTON_RESUMIR, bot.BOTON_COMPLETO)
+    assert "Picks guardados" in corto and "Picks guardados" in completo
     assert all(f"<b>{i}. " in corto for i in (1, 2, 3)) and "valor" in corto
     bot.atender(tg, msg(1, "/ayuda"), 1)
     assert tg.boton is None

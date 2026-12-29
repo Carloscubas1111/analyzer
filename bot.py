@@ -108,7 +108,7 @@ def formatear(a, textos, nota):
     return "\n\n".join(partes)
 
 
-def formatear_corto(a):
+def formatear_corto(a, nota):
     partes = [f"⚽ <b>{escape(a['local'])} vs {escape(a['visitante'])}</b>"]
     if a["avisos"]:
         partes.append("\n".join("⚠️ " + escape(x) for x in a["avisos"]))
@@ -119,6 +119,7 @@ def formatear_corto(a):
         partes.append(t + "\n" + escape(porque_corto(k["clave"], a)))
     if any(k["ev"] and k["ev"] > EV_SOSPECHOSO for k in a["picks"]):
         partes.append("⚠️ Un valor de más del 20% suele ser error del modelo.")
+    partes.append(nota)
     return "\n\n".join(partes)
 
 
@@ -177,7 +178,8 @@ def responder(texto):
         a = analizar(partido, ligas[partido["liga"]], cuotas)
     except ErrorConsulta as e:
         return escape(str(e)), None
-    return formatear(a, explicar(a), _guardar(a)), formatear_corto(a)
+    nota = _guardar(a)
+    return formatear(a, explicar(a), nota), formatear_corto(a, nota)
 
 
 def _pulsar_boton(tg, q, usuario):
@@ -225,7 +227,7 @@ def atender(tg, update, usuario):
     if corta is None:
         tg.enviar(chat, respuesta)
         return
-    enviado = tg.enviar(chat, respuesta, BOTON_RESUMIR)
+    enviado = tg.enviar(chat, corta, BOTON_COMPLETO)
     _recordados[enviado["message_id"]] = {"completo": respuesta, "resumen": corta}
     if len(_recordados) > MAX_RECORDADOS:
         del _recordados[next(iter(_recordados))]
