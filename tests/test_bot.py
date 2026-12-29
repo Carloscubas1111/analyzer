@@ -1,0 +1,375 @@
+"""Tests sin red: python -m pytest tests"""
+import os
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import bot
+import datos
+import modelo
+import registro
+from explicacion import explicar, frases
+from partidos import ErrorConsulta, buscar_equipo, directorio, interpretar, resolver
+from picks import analizar, elegir_picks
+
+PL = [("Arsenal FC", "Arsenal", "ARS"), ("Chelsea FC", "Chelsea", "CHE"),
+      ("Manchester City FC", "Man City", "MCI"), ("Manchester United FC", "Man United", "MUN")]
+FL1 = [("Paris Saint-Germain FC", "PSG", "PSG"), ("Paris FC", "Paris FC", "PAR"), ("Olympique Lyonnais", "Lyon", "LYO")]
+PD = [("Club Atlético de Madrid", "Atleti", "ATM"), ("Sevilla FC", "Sevilla", "SEV")]
+BSA = [("CA Mineiro", "Atlético Mineiro", "CAM"), ("EC Bahia", "Bahia", "BAH")]
+
+
+@pytest.fixture(autouse=True)
+def base_temporal(tmp_path, monkeypatch):
+    """Ningun test toca el picks.db real."""
+    monkeypatch.setattr(registro, "RUTA", str(tmp_path / "picks.db"))
+
+
+def eq(t):
+    return dict(zip(("name", "shortName", "tla"), t))
+
+
+def partido(l, v, gl=None, gv=None, fecha="2026-10-01T15:00:00Z", estado=None):
+    return {"id": 1, "homeTeam": eq(l), "awayTeam": eq(v), "utcDate": fecha,
+            "status": estado or ("FINISHED" if gl is not None else "TIMED"),
+            "score": {"fullTime": {"home": gl, "away": gv}, "halfTime": {"home": 0, "away": 0}}}
+
+
+def liga(equipos, vueltas=2):
+    out = []
+    for d in range(vueltas):
+        for i, a in enumerate(equipos):
+            for j, b in enumerate(equipos):
+                if i != j:
+                    out.append(partido(a, b, max(0, 3 - i), j % 2, f"2026-1{d}-{i * 4 + j + 1:02}T15:00:00Z"))
+    return out
+
+
+@pytest.fixture
+def ligas():
+    return {"PL": liga(PL) + [partido(PL[0], PL[1], fecha="2099-01-05T20:00:00Z")],
+            "FL1": liga(FL1), "PD": liga(PD), "BSA": liga(BSA),
+            "CL": [partido(PL[0], PD[0], 1, 1), partido((None, None, None), PL[0])]}
+
+
+# --- interpretar ---
+def test_partido_simple():
+    assert interpretar("Arsenal vs Chelsea") == ("Arsenal", "Chelsea", {})
+
+
+@pytest.mark.parametrize("texto", ["arsenal VS. chelsea 1=2.10 X=3,40 over: 1.85 sí=1.7",
+                                   "arsenal v chelsea 1 = 2.1, x = 3.4, over = 1.85, btts = 1.7"])
+def test_cuotas(texto):
+    assert interpretar(texto) == ("arsenal", "chelsea", {"1": 2.1, "X": 3.4, "over": 1.85, "si": 1.7})
+
+
+@pytest.mark.parametrize("texto", ["hola", "Arsenal", "Arsenal vs", "a vs b vs c", "Arsenal vs Chelsea 2.10 3.40",
+                                   "Arsenal vs Chelsea 1=0.9", "Arsenal vs Chelsea 1=1", "Arsenal vs Chelsea foo=2",
+                                   "Arsenal vs Chelsea 1=2 1=3", "Arsenal vs Chelsea 1=abc",
+                                   "Arsenal vs Chelsea 1=2.1.5"])
+def test_entradas_invalidas(texto):
+    with pytest.raises(ErrorConsulta):
+        interpretar(texto)
+
+
+def test_equipo_con_numero():
+    assert interpretar("Schalke 04 vs 1. FC Köln 1=2.0")[:2] == ("Schalke 04", "1. FC Köln")
+
+
+# --- equipos ---
+def test_busqueda(ligas):
+    d = directorio(ligas)
+    assert buscar_equipo("man city", d) == ["Manchester City FC"]
+    assert buscar_equipo("ATLETI", d) == ["Club Atlético de Madrid"]
+    assert len(buscar_equipo("manchester", d)) == 2
+    assert len(buscar_equipo("paris", d)) == 2
+    assert buscar_equipo("boca", d) == []
+
+
+def test_ambiguo_lo_dice(ligas):
+    with pytest.raises(ErrorConsulta, match="ambiguo.*Manchester City FC, Manchester United FC"):
+        resolver("Manchester", "Chelsea", ligas)
+
+
+def test_rival_desambigua(ligas):
+    assert resolver("atletico", "sevilla", ligas)["local"] == "Club Atlético de Madrid"
+
+
+def test_errores_de_equipos(ligas):
+    with pytest.raises(ErrorConsulta, match="(?s)No encuentro.*Arsenal FC"):
+        resolver("Arsenel", "Chelsea", ligas)
+    with pytest.raises(ErrorConsulta, match="no comparten"):
+        resolver("Chelsea", "Bahia", ligas)
+    with pytest.raises(ErrorConsulta, match="mismo equipo"):
+        resolver("Arsenal", "ARS", ligas)
+
+
+def test_local_visitante(ligas):
+    p = resolver("Arsenal", "Chelsea", ligas)
+    assert p["proximo"] and p["liga"] == "PL" and p["avisos"] == []
+    p = resolver("Chelsea", "Arsenal", ligas)
+    assert p["proximo"] is None and "Arsenal FC de local" in p["avisos"][0]
+    assert "hipotético" in resolver("Man City", "Arsenal", ligas)["avisos"][0]
+
+
+def test_faltan_datos(ligas):
+    p = resolver("Arsenal", "Atleti", ligas)
+    with pytest.raises(ErrorConsulta, match="Faltan datos"):
+        analizar(p, ligas["CL"], {})
+
+
+# --- picks ---
+POISSON = {"p_gana_local": 50.0, "p_empate": 28.0, "p_gana_visita": 22.0,
+           "p_btts_si": 45.0, "p_btts_no": 55.0, "p_over25": 60.0, "p_under25": 40.0}
+
+
+def test_un_pick_por_mercado():
+    picks, otras = elegir_picks(POISSON, {}, "A", "B")
+    assert [p["clave"] for p in picks] == ["over", "no", "1"] and otras == []
+    assert all(p["ev"] is None for p in picks)
+
+
+def test_valor_esperado_y_orden():
+    picks, otras = elegir_picks(POISSON, {"1": 2.2, "over": 1.5, "2": 5.0}, "A", "B")
+    assert [p["clave"] for p in picks] == ["1", "over", "no"]
+    assert picks[0]["ev"] == pytest.approx(0.10) and picks[1]["ev"] == pytest.approx(-0.10)
+    assert otras[0]["clave"] == "2" and otras[0]["ev"] == pytest.approx(0.10)
+
+
+# --- explicaciones ---
+def test_groq_solo_elige_frases_verificadas(ligas):
+    a = analizar(resolver("Arsenal", "Chelsea", ligas), ligas["PL"], {})
+    c = a["picks"][0]["clave"]
+    validas = frases(c, a)
+
+    def falla(_):
+        raise TimeoutError
+
+    r = explicar(a, lambda d: {c: ["forma_visitante", "forma_visitante", "inventada", 7]})[c]
+    assert validas["forma_visitante"] in r and r.count(validas["forma_visitante"]) == 1
+    assert not any(f in r for i, f in validas.items() if i != "forma_visitante")
+    # Texto libre, tipos raros o caida: siempre salen frases del codigo
+    normal = explicar(a, falla)
+    for raro in ({c: "Haaland mete 99 goles."}, {c: ["Haaland"]}, {c: None}, {}, ["x"], None):
+        assert explicar(a, lambda d: raro) == normal
+
+
+def test_forma_reciente_bien_contada(ligas):
+    a = analizar(resolver("Man United", "Arsenal", ligas), ligas["PL"], {})
+    u = a["hechos"]["local"]["ultimos_partidos"]
+    v = sum(x["resultado"] == "V" for x in u)
+    assert f"últimos {len(u)}: {v}V" in frases("1", a)["forma_local"]
+
+
+# --- bot ---
+def pedir(texto):
+    return bot.responder(texto)[0]
+
+
+class TgFalso:
+    def __init__(self):
+        self.enviados, self.editados, self.llamadas = [], [], []
+
+    def llamar(self, metodo, **k):
+        self.llamadas.append((metodo, k))
+
+    def enviar(self, chat, html, boton=None):
+        self.enviados.append(html)
+        self.boton = boton
+        return {"message_id": 500}
+
+    def editar(self, chat, mensaje, html, boton):
+        self.editados.append((mensaje, html, boton))
+
+
+def msg(uid, texto="/start", tipo="private"):
+    return {"update_id": 1, "message": {"from": {"id": uid}, "chat": {"id": uid, "type": tipo}, "text": texto}}
+
+
+def test_solo_responde_al_usuario():
+    tg = TgFalso()
+    for u in (msg(2), msg(1, tipo="group"), {"update_id": 1}, {"update_id": 1, "message": {"chat": {"id": 1}}}):
+        bot.atender(tg, u, 1)
+    assert tg.enviados == []
+    bot.atender(tg, msg(1), 1)
+    assert len(tg.enviados) == 1
+
+
+def test_respuesta_completa(ligas, monkeypatch):
+    monkeypatch.setattr(datos, "get_todas_las_ligas", lambda: (ligas, ["SA"]))
+    monkeypatch.setattr(bot, "explicar", lambda a: explicar(a, lambda h: {}))
+    r = pedir("Arsenal vs Chelsea 1=2.10 over=1.5")
+    assert all(x in r for x in ("Arsenal FC vs Chelsea FC", "valor esperado", "BTTS", "fuente: goles", "Serie A", "Picks guardados"))
+    assert "casi siempre" in pedir("Arsenal vs Chelsea 1=50")
+    assert "casi siempre" not in pedir("Arsenal vs Chelsea 1=1.01")
+    assert "&lt;b&gt;" in pedir("<b>x vs Chelsea")
+    assert "No guardado" in pedir("Chelsea vs Arsenal")
+    monkeypatch.setattr(datos, "get_todas_las_ligas", lambda: ({}, list(datos.LIGAS)))
+    assert "no responde" in pedir("Arsenal vs Chelsea")
+
+
+def test_error_interno_no_tumba_el_bot(monkeypatch):
+    tg = TgFalso()
+    monkeypatch.setattr(bot, "responder", lambda t: 1 / 0)
+    bot.atender(tg, msg(1, "a vs b"), 1)
+    assert "error interno" in tg.enviados[0]
+
+
+def test_el_token_no_se_filtra(monkeypatch):
+    tg = bot.Telegram("SECRETO")
+
+    def post(url, **k):
+        raise bot.requests.ConnectionError(url)
+
+    monkeypatch.setattr(tg._sesion, "post", post)
+    with pytest.raises(bot.ErrorTelegram) as e:
+        tg.llamar("getMe")
+    assert "SECRETO" not in str(e.value) and e.value.__suppress_context__
+
+
+# --- modelo ---
+def _stats(**k):
+    return {"partidos_local": 9, "partidos_visita": 9, "avg_gf_local": 1.5, "avg_gf_visita": 1.2,
+            "rating_ataque": 1.0, "rating_defensa": 1.0, **k}
+
+
+LIGA = {"avg_local": 1.5, "avg_visita": 1.2, "gpg": 1.35}
+
+
+def test_penales_y_prorroga_no_cuentan():
+    m = {"score": {"fullTime": {"home": 5, "away": 4}, "regularTime": {"home": 1, "away": 1}}}
+    assert modelo.goles_90(m) == (1, 1)
+    assert modelo.goles_90({"score": {"fullTime": {"home": 2, "away": 0}}}) == (2, 0)
+
+
+def test_equipos_medios_dan_la_media_de_la_liga():
+    p = modelo.calcular_poisson(_stats(), _stats(), LIGA)
+    assert (p["lambda_local"], p["lambda_visita"]) == (1.5, 1.2)
+
+
+def test_no_se_pierde_probabilidad_con_muchos_goles(monkeypatch):
+    monkeypatch.setattr(modelo, "PESO_TOTAL", 1.0)
+    p = modelo.calcular_poisson(_stats(rating_ataque=2.0, rating_defensa=2.0),
+                                _stats(rating_ataque=2.0, rating_defensa=2.0), LIGA)
+    assert p["p_gana_local"] + p["p_empate"] + p["p_gana_visita"] == pytest.approx(100, abs=0.2)
+    assert p["p_over25"] > 99
+
+
+# --- registro ---
+def _analisis(ligas, cuotas=None, **cambios):
+    a = analizar(resolver("Arsenal", "Chelsea", ligas), ligas["PL"], cuotas or {})
+    a["proximo"] = {**a["proximo"], "id": 77, **cambios}
+    return a
+
+
+def _filas():
+    with registro._abrir() as con:
+        return [dict(f) for f in con.execute("SELECT * FROM picks ORDER BY id")]
+
+
+def _jugado(gl, gv, estado="FINISHED"):
+    return lambda ids: [{"id": i, "status": estado, "utcDate": "2026-01-01T00:00:00Z",
+                         "score": {"fullTime": {"home": gl, "away": gv}}} for i in ids]
+
+
+def _empezar():
+    with registro._abrir() as con:
+        con.execute("UPDATE picks SET fecha_partido = '2026-01-01T00:00:00Z'")
+
+
+def test_guardar_no_duplica_y_conserva_la_cuota(ligas):
+    assert registro.guardar(_analisis(ligas, {"1": 2.0}))
+    assert registro.guardar(_analisis(ligas))
+    f = _filas()
+    assert len(f) == 3 and all(x["modelo"] == modelo.VERSION and x["fuente"] == "goles" for x in f)
+    uno = next(x for x in f if x["clave"] == "1")
+    assert uno["cuota"] == 2.0 and uno["valor_esperado"] == pytest.approx(uno["probabilidad"] / 50 - 1)
+    registro.guardar(_analisis(ligas, {"1": 1.5}))
+    assert next(x for x in _filas() if x["clave"] == "1")["cuota"] == 1.5
+
+
+def test_no_guarda_partidos_empezados_ni_hipoteticos(ligas):
+    assert not registro.guardar(_analisis(ligas, status="IN_PLAY"))
+    assert not registro.guardar(_analisis(ligas, utcDate="2026-01-01T00:00:00Z"))
+    assert not registro.guardar({**_analisis(ligas), "proximo": None})
+    assert _filas() == []
+
+
+@pytest.mark.parametrize("gl,gv,ganan", [(1, 0, {"1", "no", "under"}), (1, 1, {"X", "si", "under"}),
+                                         (1, 2, {"2", "si", "over"}), (0, 3, {"2", "no", "over"})])
+def test_acierta(gl, gv, ganan):
+    assert {c for c in ("1", "X", "2", "si", "no", "over", "under") if registro.acierta(c, gl, gv)} == ganan
+
+
+def test_resultados_e_historial(ligas):
+    registro.guardar(_analisis(ligas, {"1": 2.0, "over": 1.5, "under": 1.5}))
+    assert registro.actualizar_resultados(_jugado(9, 9)) == 0  # aun no se ha jugado
+    _empezar()
+    assert registro.actualizar_resultados(lambda ids: None) is None
+    assert registro.actualizar_resultados(_jugado(None, None, "POSTPONED")) == 0
+    assert registro.historial()["pendientes"] == 3
+    assert registro.actualizar_resultados(_jugado(3, 0)) == 3
+    assert registro.actualizar_resultados(_jugado(0, 3)) == 0  # ya cerrado: no cambia
+    t = registro.historial()["total"]
+    esperado = sum((x["cuota"] - 1) if x["resultado"] == "ganado" else -1 for x in _filas() if x["cuota"])
+    assert t["n"] == 3 and t["con_cuota"] == 2 and t["beneficio"] == pytest.approx(esperado)
+    # una consulta tardia no reescribe un pick cerrado
+    antes = _filas()
+    registro.guardar(_analisis(ligas, {"1": 9.0}))
+    assert _filas() == antes
+    r = bot.formatear_historial(registro.historial(), True)
+    assert "Arsenal FC 3-0 Chelsea FC" in r and "sobre todo suerte" in r
+
+
+def test_anulado_no_cuenta(ligas):
+    registro.guardar(_analisis(ligas, {"1": 2.0}))
+    _empezar()
+    assert registro.actualizar_resultados(_jugado(None, None, "CANCELLED")) == 3
+    h = registro.historial()
+    assert h["anulados"] == 3 and h["total"]["n"] == 0
+    assert "Aún no hay" in pedir("/historial@mibot")
+
+
+def test_fallo_al_guardar_no_impide_responder(ligas, monkeypatch, tmp_path):
+    monkeypatch.setattr(registro, "RUTA", str(tmp_path / "no" / "existe.db"))
+    assert "No pude guardar" in bot._guardar(_analisis(ligas))
+
+
+def test_dixon_coles(monkeypatch):
+    puro = modelo.calcular_poisson(_stats(), _stats(), LIGA)
+    monkeypatch.setattr(modelo, "RHO", -0.1)
+    dc = modelo.calcular_poisson(_stats(), _stats(), LIGA)
+    assert dc["p_empate"] > puro["p_empate"] and dc["p_btts_si"] > puro["p_btts_si"]
+    assert dc["p_over25"] == puro["p_over25"]  # solo reparte entre marcadores de hasta 2 goles
+    assert dc["p_gana_local"] + dc["p_empate"] + dc["p_gana_visita"] == pytest.approx(100, abs=0.2)
+
+
+# --- boton de resumir ---
+def _pulsar(uid, accion, mensaje=500):
+    return {"update_id": 2, "callback_query": {"id": "q", "from": {"id": uid}, "data": accion, "message": {
+        "message_id": mensaje, "chat": {"id": uid, "type": "private"}}}}
+
+
+def test_resumen_primero_y_ver_completo(ligas, monkeypatch):
+    monkeypatch.setattr(datos, "get_todas_las_ligas", lambda: (ligas, []))
+    monkeypatch.setattr(bot, "explicar", lambda a: explicar(a, lambda h: {}))
+    monkeypatch.setattr(bot, "_recordados", {})
+    tg = TgFalso()
+    bot.atender(tg, msg(1, "Arsenal vs Chelsea 1=2.10"), 1)
+    corto = tg.enviados[0]
+    assert tg.boton == bot.BOTON_COMPLETO
+    bot.atender(tg, _pulsar(2, "resumen"), 1)  # otro usuario
+    bot.atender(tg, _pulsar(1, "resumen", 999), 1)  # mensaje de antes de reiniciar
+    bot.atender(tg, _pulsar(1, "otra"), 1)
+    assert tg.editados == []
+    bot.atender(tg, _pulsar(1, "completo"), 1)
+    bot.atender(tg, _pulsar(1, "resumen"), 1)
+    (_, completo, b1), (_, vuelta, b2) = tg.editados
+    assert len(corto) < len(completo) / 2 and vuelta == corto
+    assert (b1, b2) == (bot.BOTON_RESUMIR, bot.BOTON_COMPLETO)
+    assert "Picks guardados" in corto and "Picks guardados" in completo
+    assert all(f"<b>{i}. " in corto for i in (1, 2, 3)) and "valor" in corto
+    bot.atender(tg, msg(1, "/ayuda"), 1)
+    assert tg.boton is None
