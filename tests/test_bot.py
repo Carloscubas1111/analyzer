@@ -326,3 +326,12 @@ def test_anulado_no_cuenta(ligas):
 def test_fallo_al_guardar_no_impide_responder(ligas, monkeypatch, tmp_path):
     monkeypatch.setattr(registro, "RUTA", str(tmp_path / "no" / "existe.db"))
     assert "No pude guardar" in bot._guardar(_analisis(ligas))
+
+
+def test_dixon_coles(monkeypatch):
+    puro = modelo.calcular_poisson(_stats(), _stats(), LIGA)
+    monkeypatch.setattr(modelo, "RHO", -0.1)
+    dc = modelo.calcular_poisson(_stats(), _stats(), LIGA)
+    assert dc["p_empate"] > puro["p_empate"] and dc["p_btts_si"] > puro["p_btts_si"]
+    assert dc["p_over25"] == puro["p_over25"]  # solo reparte entre marcadores de hasta 2 goles
+    assert dc["p_gana_local"] + dc["p_empate"] + dc["p_gana_visita"] == pytest.approx(100, abs=0.2)

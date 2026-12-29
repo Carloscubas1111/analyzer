@@ -11,6 +11,10 @@ PESO_RECIENTE = 0.10     # peso de los ultimos partidos frente a la temporada
 PARTIDOS_LASTRE = 8.0   # regresion a la media: con n partidos el rating pesa n/(n+lastre)
 PESO_CAMPO = 0.10       # cuanto cuenta el rendimiento propio en casa/fuera
 PESO_TOTAL = 0.40        # cuanto se aleja el total de goles de la media de la liga
+# Correccion de Dixon-Coles para 0-0, 1-0, 0-1 y 1-1. Apagada (0 = Poisson puro): el valor
+# optimo en 2023-2024 (-0.14) no mejoro 1X2 ni BTTS en conjunto en 2025-2026.
+# Al activarla, cambiar VERSION.
+RHO = 0.0
 MAX_GOLES = 16          # tamano de la matriz de marcadores
 
 
@@ -283,6 +287,10 @@ def calcular_poisson(s1, s2, liga_avg):
 
     N = MAX_GOLES
     matriz = [[poisson_pmf(i, lambda_local) * poisson_pmf(j, lambda_visita) for j in range(N)] for i in range(N)]
+    matriz[0][0] *= 1 - lambda_local * lambda_visita * RHO
+    matriz[0][1] *= 1 + lambda_local * RHO
+    matriz[1][0] *= 1 + lambda_visita * RHO
+    matriz[1][1] *= 1 - RHO
     total = sum(map(sum, matriz))
     matriz = [[p / total for p in fila] for fila in matriz]
 
