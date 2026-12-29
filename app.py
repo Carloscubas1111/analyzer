@@ -1,4 +1,5 @@
 import os
+import re
 from flask import Flask, render_template, request, jsonify
 from groq import Groq
 from dotenv import load_dotenv
@@ -198,7 +199,9 @@ Si dos o más picks están correlacionados (caen juntos), añade esta línea al 
 
     os.makedirs("analisis", exist_ok=True)
     fecha = datetime.now().strftime("%Y%m%d_%H%M%S")
-    nombre = f"analisis/{equipo1.replace(' ','_')}_vs_{equipo2.replace(' ','_')}_{fecha}.txt"
+    # Fuera los caracteres que no valen en un nombre de archivo (FK Bodø/Glimt)
+    base = re.sub(r'[\\/:*?"<>|\s]+', "_", f"{equipo1}_vs_{equipo2}")
+    nombre = f"analisis/{base}_{fecha}.txt"
     with open(nombre, "w", encoding="utf-8") as f:
         f.write(analisis)
 
@@ -213,4 +216,6 @@ Si dos o más picks están correlacionados (caen juntos), añade esta línea al 
 
 
 if __name__ == "__main__":
-    app.run(debug=True, host='0.0.0.0')
+    # Solo este PC. Para abrirla desde otro dispositivo de tu red: WEB_HOST=0.0.0.0 en .env.
+    # Sin debug: el depurador de Flask permite ejecutar codigo a quien llegue a la pagina.
+    app.run(host=os.getenv("WEB_HOST", "127.0.0.1"))
