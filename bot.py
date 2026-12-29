@@ -1,6 +1,7 @@
 """Bot de Telegram. Arrancar con: venv\\Scripts\\python.exe bot.py"""
 import logging
 import os
+import sqlite3
 import sys
 import time
 from html import escape
@@ -9,6 +10,7 @@ import requests
 from dotenv import load_dotenv
 
 import datos
+import registro
 from explicacion import explicar
 from partidos import FORMATO, ErrorConsulta, fecha_local, interpretar, resolver
 from picks import analizar
@@ -17,10 +19,13 @@ load_dotenv()
 log = logging.getLogger("bot")
 
 EV_SOSPECHOSO = 0.20
+CADA_CUANTO = 3600       # segundos entre revisiones de resultados
+MUESTRA_MINIMA = 100     # picks cerrados para sacar conclusiones
 
 AYUDA = ("Envíame un partido y te doy un pick de 1X2, uno de ambos anotan (BTTS) y uno de Over/Under 2.5.\n\n"
          f"{FORMATO}\n\n"
          "El primer equipo es el local. Puedes dar solo algunas cuotas.\n"
+         "/historial muestra cómo van los picks guardados.\n"
          "Ligas: " + ", ".join(datos.LIGAS.values()) + ".")
 
 
@@ -57,7 +62,7 @@ def _linea_equipo(h, donde):
             escape(", ".join(f"{u['resultado']} {u['marcador']}" for u in h["ultimos_partidos"])))
 
 
-def formatear(a, textos):
+def formatear(a, textos, nota):
     p = a["poisson"]
     cuando = fecha_local(a["proximo"]["utcDate"]) if a["proximo"] else "sin fecha"
     partes = [f"⚽ <b>{escape(a['local'])} vs {escape(a['visitante'])}</b>\n{datos.LIGAS[a['liga']]} · {cuando}"]
@@ -79,11 +84,53 @@ def formatear(a, textos):
                   + _linea_equipo(a["hechos"]["local"], "En casa") + "\n"
                   + _linea_equipo(a["hechos"]["visitante"], "Fuera") + "\n"
                   + f"Goles esperados por el modelo: {p['lambda_local']} - {p['lambda_visita']}")
+    partes.append(nota)
     return "\n\n".join(partes)
+
+
+def _linea_resumen(nombre, r):
+    t = f"<b>{escape(nombre)}</b>: {r['ganados']}/{r['n']} acertados ({r['acierto']:.0f}%, previsto {r['previsto']:.0f}%)"
+    if r["con_cuota"]:
+        t += f"\n  Con cuota: {r['con_cuota']} picks, {r['beneficio']:+.2f} unidades ({r['roi']:+.1f}%)"
+    return t
+
+
+def formatear_historial(h, actualizado):
+    partes = ["📒 <b>Historial de picks</b>"]
+    if not actualizado:
+        partes.append("⚠️ No pude consultar los últimos resultados; puede faltar alguno.")
+    if h["total"]["n"]:
+        lineas = [_linea_resumen("Total", h["total"])] + [_linea_resumen(m, r) for m, r in h["mercados"].items()]
+        if h["con_valor"]["n"]:
+            lineas.append(_linea_resumen("Solo valor esperado positivo", h["con_valor"]))
+        partes.append("\n".join(lineas))
+        partes.append("<b>Últimos</b>\n" + "\n".join(
+            f"{'✅' if f['resultado'] == 'ganado' else '❌'} {escape(f['local'])} {f['goles_local']}-"
+            f"{f['goles_visitante']} {escape(f['visitante'])}: {escape(f['pick'])} ({f['probabilidad']}%)"
+            for f in h["ultimos"]))
+        if h["total"]["n"] < MUESTRA_MINIMA:
+            partes.append(f"⚠️ Con menos de {MUESTRA_MINIMA} picks cerrados, estos números son sobre todo suerte.")
+    else:
+        partes.append("Aún no hay picks con resultado.")
+    partes.append(f"Pendientes: {h['pendientes']}" + (f" · Anulados: {h['anulados']}" if h["anulados"] else ""))
+    return "\n\n".join(partes)
+
+
+def _guardar(a):
+    try:
+        if registro.guardar(a):
+            return "💾 Picks guardados. /historial"
+        return "No guardado: no hay un partido pendiente con ese local y visitante."
+    except sqlite3.Error:
+        log.exception("No pude guardar los picks")
+        return "⚠️ No pude guardar los picks en el registro."
 
 
 def responder(texto):
     """Texto del usuario -> respuesta en HTML."""
+    if texto.split()[0].split("@")[0].lower() == "/historial":
+        actualizado = registro.actualizar_resultados() is not None
+        return formatear_historial(registro.historial(), actualizado)
     if texto.startswith("/"):
         return escape(AYUDA)
     try:
@@ -96,7 +143,7 @@ def responder(texto):
         a = analizar(partido, ligas[partido["liga"]], cuotas)
     except ErrorConsulta as e:
         return escape(str(e))
-    return formatear(a, explicar(a))
+    return formatear(a, explicar(a), _guardar(a))
 
 
 def atender(tg, update, usuario):
@@ -131,6 +178,16 @@ def configuracion():
     return token, int(usuario)
 
 
+def revisar_resultados():
+    try:
+        n = registro.actualizar_resultados()
+    except Exception:
+        log.exception("Error al revisar resultados")
+        return
+    if n:
+        log.info("Resultados: %d picks cerrados", n)
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -141,7 +198,11 @@ def main():
     except ErrorTelegram as e:
         sys.exit(f"No pude conectar con Telegram: {e}")
     offset = 0
+    proxima_revision = 0.0
     while True:
+        if time.monotonic() >= proxima_revision:
+            revisar_resultados()
+            proxima_revision = time.monotonic() + CADA_CUANTO
         try:
             updates = tg.llamar("getUpdates", espera=65, offset=offset, timeout=50, allowed_updates=["message"])
         except ErrorTelegram as e:

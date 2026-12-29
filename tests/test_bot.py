@@ -9,6 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import bot
 import datos
 import modelo
+import registro
 from explicacion import explicar, frases
 from partidos import ErrorConsulta, buscar_equipo, directorio, interpretar, resolver
 from picks import analizar, elegir_picks
@@ -20,12 +21,18 @@ PD = [("Club Atlético de Madrid", "Atleti", "ATM"), ("Sevilla FC", "Sevilla", "
 BSA = [("CA Mineiro", "Atlético Mineiro", "CAM"), ("EC Bahia", "Bahia", "BAH")]
 
 
+@pytest.fixture(autouse=True)
+def base_temporal(tmp_path, monkeypatch):
+    """Ningun test toca el picks.db real."""
+    monkeypatch.setattr(registro, "RUTA", str(tmp_path / "picks.db"))
+
+
 def eq(t):
     return dict(zip(("name", "shortName", "tla"), t))
 
 
 def partido(l, v, gl=None, gv=None, fecha="2026-10-01T15:00:00Z", estado=None):
-    return {"homeTeam": eq(l), "awayTeam": eq(v), "utcDate": fecha,
+    return {"id": 1, "homeTeam": eq(l), "awayTeam": eq(v), "utcDate": fecha,
             "status": estado or ("FINISHED" if gl is not None else "TIMED"),
             "score": {"fullTime": {"home": gl, "away": gv}, "halfTime": {"home": 0, "away": 0}}}
 
@@ -42,7 +49,7 @@ def liga(equipos, vueltas=2):
 
 @pytest.fixture
 def ligas():
-    return {"PL": liga(PL) + [partido(PL[0], PL[1], fecha="2027-01-05T20:00:00Z")],
+    return {"PL": liga(PL) + [partido(PL[0], PL[1], fecha="2099-01-05T20:00:00Z")],
             "FL1": liga(FL1), "PD": liga(PD), "BSA": liga(BSA),
             "CL": [partido(PL[0], PD[0], 1, 1), partido((None, None, None), PL[0])]}
 
@@ -185,10 +192,11 @@ def test_respuesta_completa(ligas, monkeypatch):
     monkeypatch.setattr(datos, "get_todas_las_ligas", lambda: (ligas, ["SA"]))
     monkeypatch.setattr(bot, "explicar", lambda a: explicar(a, lambda h: {}))
     r = bot.responder("Arsenal vs Chelsea 1=2.10 over=1.5")
-    assert all(x in r for x in ("Arsenal FC vs Chelsea FC", "valor esperado", "BTTS", "fuente: goles", "Serie A"))
+    assert all(x in r for x in ("Arsenal FC vs Chelsea FC", "valor esperado", "BTTS", "fuente: goles", "Serie A", "Picks guardados"))
     assert "casi siempre" in bot.responder("Arsenal vs Chelsea 1=50")
     assert "casi siempre" not in bot.responder("Arsenal vs Chelsea 1=1.01")
     assert "&lt;b&gt;" in bot.responder("<b>x vs Chelsea")
+    assert "No guardado" in bot.responder("Chelsea vs Arsenal")
     monkeypatch.setattr(datos, "get_todas_las_ligas", lambda: ({}, list(datos.LIGAS)))
     assert "no responde" in bot.responder("Arsenal vs Chelsea")
 
@@ -238,3 +246,83 @@ def test_no_se_pierde_probabilidad_con_muchos_goles(monkeypatch):
                                 _stats(rating_ataque=2.0, rating_defensa=2.0), LIGA)
     assert p["p_gana_local"] + p["p_empate"] + p["p_gana_visita"] == pytest.approx(100, abs=0.2)
     assert p["p_over25"] > 99
+
+
+# --- registro ---
+def _analisis(ligas, cuotas=None, **cambios):
+    a = analizar(resolver("Arsenal", "Chelsea", ligas), ligas["PL"], cuotas or {})
+    a["proximo"] = {**a["proximo"], "id": 77, **cambios}
+    return a
+
+
+def _filas():
+    with registro._abrir() as con:
+        return [dict(f) for f in con.execute("SELECT * FROM picks ORDER BY id")]
+
+
+def _jugado(gl, gv, estado="FINISHED"):
+    return lambda ids: [{"id": i, "status": estado, "utcDate": "2026-01-01T00:00:00Z",
+                         "score": {"fullTime": {"home": gl, "away": gv}}} for i in ids]
+
+
+def _empezar():
+    with registro._abrir() as con:
+        con.execute("UPDATE picks SET fecha_partido = '2026-01-01T00:00:00Z'")
+
+
+def test_guardar_no_duplica_y_conserva_la_cuota(ligas):
+    assert registro.guardar(_analisis(ligas, {"1": 2.0}))
+    assert registro.guardar(_analisis(ligas))
+    f = _filas()
+    assert len(f) == 3 and all(x["modelo"] == modelo.VERSION and x["fuente"] == "goles" for x in f)
+    uno = next(x for x in f if x["clave"] == "1")
+    assert uno["cuota"] == 2.0 and uno["valor_esperado"] == pytest.approx(uno["probabilidad"] / 50 - 1)
+    registro.guardar(_analisis(ligas, {"1": 1.5}))
+    assert next(x for x in _filas() if x["clave"] == "1")["cuota"] == 1.5
+
+
+def test_no_guarda_partidos_empezados_ni_hipoteticos(ligas):
+    assert not registro.guardar(_analisis(ligas, status="IN_PLAY"))
+    assert not registro.guardar(_analisis(ligas, utcDate="2026-01-01T00:00:00Z"))
+    assert not registro.guardar({**_analisis(ligas), "proximo": None})
+    assert _filas() == []
+
+
+@pytest.mark.parametrize("gl,gv,ganan", [(1, 0, {"1", "no", "under"}), (1, 1, {"X", "si", "under"}),
+                                         (1, 2, {"2", "si", "over"}), (0, 3, {"2", "no", "over"})])
+def test_acierta(gl, gv, ganan):
+    assert {c for c in ("1", "X", "2", "si", "no", "over", "under") if registro.acierta(c, gl, gv)} == ganan
+
+
+def test_resultados_e_historial(ligas):
+    registro.guardar(_analisis(ligas, {"1": 2.0, "over": 1.5, "under": 1.5}))
+    assert registro.actualizar_resultados(_jugado(9, 9)) == 0  # aun no se ha jugado
+    _empezar()
+    assert registro.actualizar_resultados(lambda ids: None) is None
+    assert registro.actualizar_resultados(_jugado(None, None, "POSTPONED")) == 0
+    assert registro.historial()["pendientes"] == 3
+    assert registro.actualizar_resultados(_jugado(3, 0)) == 3
+    assert registro.actualizar_resultados(_jugado(0, 3)) == 0  # ya cerrado: no cambia
+    t = registro.historial()["total"]
+    esperado = sum((x["cuota"] - 1) if x["resultado"] == "ganado" else -1 for x in _filas() if x["cuota"])
+    assert t["n"] == 3 and t["con_cuota"] == 2 and t["beneficio"] == pytest.approx(esperado)
+    # una consulta tardia no reescribe un pick cerrado
+    antes = _filas()
+    registro.guardar(_analisis(ligas, {"1": 9.0}))
+    assert _filas() == antes
+    r = bot.formatear_historial(registro.historial(), True)
+    assert "Arsenal FC 3-0 Chelsea FC" in r and "sobre todo suerte" in r
+
+
+def test_anulado_no_cuenta(ligas):
+    registro.guardar(_analisis(ligas, {"1": 2.0}))
+    _empezar()
+    assert registro.actualizar_resultados(_jugado(None, None, "CANCELLED")) == 3
+    h = registro.historial()
+    assert h["anulados"] == 3 and h["total"]["n"] == 0
+    assert "Aún no hay" in bot.responder("/historial@mibot")
+
+
+def test_fallo_al_guardar_no_impide_responder(ligas, monkeypatch, tmp_path):
+    monkeypatch.setattr(registro, "RUTA", str(tmp_path / "no" / "existe.db"))
+    assert "No pude guardar" in bot._guardar(_analisis(ligas))

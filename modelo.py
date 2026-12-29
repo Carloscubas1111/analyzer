@@ -1,6 +1,8 @@
 """Ratings, estadisticas y modelo de Poisson. Sin red ni IA: solo calculos."""
 import math
 
+VERSION = "poisson-2"  # se guarda con cada pick: cambiarla al modificar el modelo
+
 DECAY = 0.90
 VENTANA_RECIENTE = 6
 # Los cuatro valores siguientes se calibraron con las temporadas 2023 y 2024 de las

@@ -108,3 +108,18 @@ def get_todas_las_ligas():
         resultado = dict(zip(LIGAS, ex.map(_get_temporada, LIGAS)))
     ligas = {c: m for c, m in resultado.items() if m is not None}
     return ligas, [c for c in LIGAS if c not in ligas]
+
+
+def get_partidos(ids):
+    """Partidos concretos por id, de cualquier temporada. None si la API falla."""
+    partidos = []
+    for i in range(0, len(ids), 50):
+        try:
+            r = requests.get(f"{FD_BASE}/matches", params={"ids": ",".join(map(str, ids[i:i + 50]))},
+                             headers=FD_HEADERS, timeout=20)
+            if r.status_code != 200:
+                return None
+            partidos += r.json()["matches"]
+        except (requests.RequestException, ValueError, KeyError):
+            return None
+    return partidos
