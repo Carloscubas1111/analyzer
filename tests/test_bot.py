@@ -1,0 +1,211 @@
+"""Tests sin red: python -m pytest tests"""
+import os
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import bot
+import datos
+from explicacion import explicar, frases
+from partidos import ErrorConsulta, buscar_equipo, directorio, interpretar, resolver
+from picks import analizar, elegir_picks
+
+PL = [("Arsenal FC", "Arsenal", "ARS"), ("Chelsea FC", "Chelsea", "CHE"),
+      ("Manchester City FC", "Man City", "MCI"), ("Manchester United FC", "Man United", "MUN")]
+FL1 = [("Paris Saint-Germain FC", "PSG", "PSG"), ("Paris FC", "Paris FC", "PAR"), ("Olympique Lyonnais", "Lyon", "LYO")]
+PD = [("Club Atlético de Madrid", "Atleti", "ATM"), ("Sevilla FC", "Sevilla", "SEV")]
+BSA = [("CA Mineiro", "Atlético Mineiro", "CAM"), ("EC Bahia", "Bahia", "BAH")]
+
+
+def eq(t):
+    return dict(zip(("name", "shortName", "tla"), t))
+
+
+def partido(l, v, gl=None, gv=None, fecha="2026-10-01T15:00:00Z", estado=None):
+    return {"homeTeam": eq(l), "awayTeam": eq(v), "utcDate": fecha,
+            "status": estado or ("FINISHED" if gl is not None else "TIMED"),
+            "score": {"fullTime": {"home": gl, "away": gv}, "halfTime": {"home": 0, "away": 0}}}
+
+
+def liga(equipos, vueltas=2):
+    out = []
+    for d in range(vueltas):
+        for i, a in enumerate(equipos):
+            for j, b in enumerate(equipos):
+                if i != j:
+                    out.append(partido(a, b, max(0, 3 - i), j % 2, f"2026-1{d}-{i * 4 + j + 1:02}T15:00:00Z"))
+    return out
+
+
+@pytest.fixture
+def ligas():
+    return {"PL": liga(PL) + [partido(PL[0], PL[1], fecha="2027-01-05T20:00:00Z")],
+            "FL1": liga(FL1), "PD": liga(PD), "BSA": liga(BSA),
+            "CL": [partido(PL[0], PD[0], 1, 1), partido((None, None, None), PL[0])]}
+
+
+# --- interpretar ---
+def test_partido_simple():
+    assert interpretar("Arsenal vs Chelsea") == ("Arsenal", "Chelsea", {})
+
+
+@pytest.mark.parametrize("texto", ["arsenal VS. chelsea 1=2.10 X=3,40 over: 1.85 sí=1.7",
+                                   "arsenal v chelsea 1 = 2.1, x = 3.4, over = 1.85, btts = 1.7"])
+def test_cuotas(texto):
+    assert interpretar(texto) == ("arsenal", "chelsea", {"1": 2.1, "X": 3.4, "over": 1.85, "si": 1.7})
+
+
+@pytest.mark.parametrize("texto", ["hola", "Arsenal", "Arsenal vs", "a vs b vs c", "Arsenal vs Chelsea 2.10 3.40",
+                                   "Arsenal vs Chelsea 1=0.9", "Arsenal vs Chelsea 1=1", "Arsenal vs Chelsea foo=2",
+                                   "Arsenal vs Chelsea 1=2 1=3", "Arsenal vs Chelsea 1=abc",
+                                   "Arsenal vs Chelsea 1=2.1.5"])
+def test_entradas_invalidas(texto):
+    with pytest.raises(ErrorConsulta):
+        interpretar(texto)
+
+
+def test_equipo_con_numero():
+    assert interpretar("Schalke 04 vs 1. FC Köln 1=2.0")[:2] == ("Schalke 04", "1. FC Köln")
+
+
+# --- equipos ---
+def test_busqueda(ligas):
+    d = directorio(ligas)
+    assert buscar_equipo("man city", d) == ["Manchester City FC"]
+    assert buscar_equipo("ATLETI", d) == ["Club Atlético de Madrid"]
+    assert len(buscar_equipo("manchester", d)) == 2
+    assert len(buscar_equipo("paris", d)) == 2
+    assert buscar_equipo("boca", d) == []
+
+
+def test_ambiguo_lo_dice(ligas):
+    with pytest.raises(ErrorConsulta, match="ambiguo.*Manchester City FC, Manchester United FC"):
+        resolver("Manchester", "Chelsea", ligas)
+
+
+def test_rival_desambigua(ligas):
+    assert resolver("atletico", "sevilla", ligas)["local"] == "Club Atlético de Madrid"
+
+
+def test_errores_de_equipos(ligas):
+    with pytest.raises(ErrorConsulta, match="(?s)No encuentro.*Arsenal FC"):
+        resolver("Arsenel", "Chelsea", ligas)
+    with pytest.raises(ErrorConsulta, match="no comparten"):
+        resolver("Chelsea", "Bahia", ligas)
+    with pytest.raises(ErrorConsulta, match="mismo equipo"):
+        resolver("Arsenal", "ARS", ligas)
+
+
+def test_local_visitante(ligas):
+    p = resolver("Arsenal", "Chelsea", ligas)
+    assert p["proximo"] and p["liga"] == "PL" and p["avisos"] == []
+    p = resolver("Chelsea", "Arsenal", ligas)
+    assert p["proximo"] is None and "Arsenal FC de local" in p["avisos"][0]
+    assert "hipotético" in resolver("Man City", "Arsenal", ligas)["avisos"][0]
+
+
+def test_faltan_datos(ligas):
+    p = resolver("Arsenal", "Atleti", ligas)
+    with pytest.raises(ErrorConsulta, match="Faltan datos"):
+        analizar(p, ligas["CL"], {})
+
+
+# --- picks ---
+POISSON = {"p_gana_local": 50.0, "p_empate": 28.0, "p_gana_visita": 22.0,
+           "p_btts_si": 45.0, "p_btts_no": 55.0, "p_over25": 60.0, "p_under25": 40.0}
+
+
+def test_un_pick_por_mercado():
+    picks, otras = elegir_picks(POISSON, {}, "A", "B")
+    assert [p["clave"] for p in picks] == ["over", "no", "1"] and otras == []
+    assert all(p["ev"] is None for p in picks)
+
+
+def test_valor_esperado_y_orden():
+    picks, otras = elegir_picks(POISSON, {"1": 2.2, "over": 1.5, "2": 5.0}, "A", "B")
+    assert [p["clave"] for p in picks] == ["1", "over", "no"]
+    assert picks[0]["ev"] == pytest.approx(0.10) and picks[1]["ev"] == pytest.approx(-0.10)
+    assert otras[0]["clave"] == "2" and otras[0]["ev"] == pytest.approx(0.10)
+
+
+# --- explicaciones ---
+def test_groq_solo_elige_frases_verificadas(ligas):
+    a = analizar(resolver("Arsenal", "Chelsea", ligas), ligas["PL"], {})
+    c = a["picks"][0]["clave"]
+    validas = frases(c, a)
+
+    def falla(_):
+        raise TimeoutError
+
+    r = explicar(a, lambda d: {c: ["forma_visitante", "forma_visitante", "inventada", 7]})[c]
+    assert validas["forma_visitante"] in r and r.count(validas["forma_visitante"]) == 1
+    assert not any(f in r for i, f in validas.items() if i != "forma_visitante")
+    # Texto libre, tipos raros o caida: siempre salen frases del codigo
+    normal = explicar(a, falla)
+    for raro in ({c: "Haaland mete 99 goles."}, {c: ["Haaland"]}, {c: None}, {}, ["x"], None):
+        assert explicar(a, lambda d: raro) == normal
+
+
+def test_forma_reciente_bien_contada(ligas):
+    a = analizar(resolver("Man United", "Arsenal", ligas), ligas["PL"], {})
+    u = a["hechos"]["local"]["ultimos_partidos"]
+    v = sum(x["resultado"] == "V" for x in u)
+    assert f"últimos {len(u)}: {v}V" in frases("1", a)["forma_local"]
+
+
+# --- bot ---
+class TgFalso:
+    def __init__(self):
+        self.enviados = []
+
+    def llamar(self, *a, **k):
+        pass
+
+    def enviar(self, chat, html):
+        self.enviados.append(html)
+
+
+def msg(uid, texto="/start", tipo="private"):
+    return {"update_id": 1, "message": {"from": {"id": uid}, "chat": {"id": uid, "type": tipo}, "text": texto}}
+
+
+def test_solo_responde_al_usuario():
+    tg = TgFalso()
+    for u in (msg(2), msg(1, tipo="group"), {"update_id": 1}, {"update_id": 1, "message": {"chat": {"id": 1}}}):
+        bot.atender(tg, u, 1)
+    assert tg.enviados == []
+    bot.atender(tg, msg(1), 1)
+    assert len(tg.enviados) == 1
+
+
+def test_respuesta_completa(ligas, monkeypatch):
+    monkeypatch.setattr(datos, "get_todas_las_ligas", lambda: (ligas, ["SA"]))
+    monkeypatch.setattr(bot, "explicar", lambda a: explicar(a, lambda h: {}))
+    r = bot.responder("Arsenal vs Chelsea 1=2.10 over=1.5")
+    assert all(x in r for x in ("Arsenal FC vs Chelsea FC", "valor esperado", "BTTS", "fuente: goles", "Serie A"))
+    assert "casi siempre" in bot.responder("Arsenal vs Chelsea 1=50")
+    assert "casi siempre" not in bot.responder("Arsenal vs Chelsea 1=1.01")
+    assert "&lt;b&gt;" in bot.responder("<b>x vs Chelsea")
+    monkeypatch.setattr(datos, "get_todas_las_ligas", lambda: ({}, list(datos.LIGAS)))
+    assert "no responde" in bot.responder("Arsenal vs Chelsea")
+
+
+def test_error_interno_no_tumba_el_bot(monkeypatch):
+    tg = TgFalso()
+    monkeypatch.setattr(bot, "responder", lambda t: 1 / 0)
+    bot.atender(tg, msg(1, "a vs b"), 1)
+    assert "error interno" in tg.enviados[0]
+
+
+def test_el_token_no_se_filtra(monkeypatch):
+    tg = bot.Telegram("SECRETO")
+
+    def post(url, **k):
+        raise bot.requests.ConnectionError(url)
+
+    monkeypatch.setattr(tg._sesion, "post", post)
+    with pytest.raises(bot.ErrorTelegram) as e:
+        tg.llamar("getMe")
+    assert "SECRETO" not in str(e.value) and e.value.__suppress_context__
