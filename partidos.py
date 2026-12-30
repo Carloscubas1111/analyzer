@@ -1,8 +1,9 @@
 """Interpreta el mensaje del usuario y localiza equipos, liga y partido."""
 import difflib
+import os
 import re
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import datos
 
@@ -170,4 +171,6 @@ def resolver(texto1, texto2, ligas, fallidas=()):
 
 
 def fecha_local(utc):
-    return datetime.fromisoformat(utc.replace("Z", "+00:00")).astimezone().strftime("%d/%m/%Y %H:%M")
+    # Render funciona en hora UTC: alli se usa la de Centroamerica (UTC-6, sin horario de verano)
+    zona = timezone(timedelta(hours=-6)) if os.getenv("RENDER") else None
+    return datetime.fromisoformat(utc.replace("Z", "+00:00")).astimezone(zona).strftime("%d/%m/%Y %H:%M")
