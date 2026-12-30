@@ -4,6 +4,7 @@ from flask import Flask, render_template, request, jsonify
 from dotenv import load_dotenv
 from datetime import datetime
 
+import webhook
 from datos import LIGAS, get_matches, get_equipos, get_proximos, build_team_matches
 from informe import redactar_informe
 from modelo import get_liga_promedios, calc_strength_table, get_stats, calcular_poisson, mejor_pick_poisson
@@ -11,6 +12,7 @@ from modelo import get_liga_promedios, calc_strength_table, get_stats, calcular_
 load_dotenv()
 
 app = Flask(__name__)
+webhook.registrar(app)
 
 
 @app.route("/")

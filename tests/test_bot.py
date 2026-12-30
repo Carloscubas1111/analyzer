@@ -1,15 +1,20 @@
 """Tests sin red: python -m pytest tests"""
+import json as _json
 import os
+import sqlite3
 import sys
 
 import pytest
+import requests
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import bot
 import datos
 import modelo
+import partidos
 import registro
+import turso
 from explicacion import explicar, frases
 from partidos import ErrorConsulta, buscar_equipo, directorio, interpretar, resolver
 from picks import analizar, elegir_picks
@@ -21,10 +26,50 @@ PD = [("Club Atlético de Madrid", "Atleti", "ATM"), ("Sevilla FC", "Sevilla", "
 BSA = [("CA Mineiro", "Atlético Mineiro", "CAM"), ("EC Bahia", "Bahia", "BAH")]
 
 
-@pytest.fixture(autouse=True)
-def base_temporal(tmp_path, monkeypatch):
-    """Ningun test toca el picks.db real."""
+def turso_simulado(monkeypatch):
+    """Turso de mentira: el formato de su API HTTP sobre un SQLite en memoria."""
+    con = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
+
+    def valor(a):
+        return {"null": lambda _: None, "integer": int, "float": float, "text": str}[a["type"]](a.get("value"))
+
+    def celda(v):
+        if v is None:
+            return {"type": "null"}
+        if isinstance(v, int):
+            return {"type": "integer", "value": str(v)}
+        return {"type": "float" if isinstance(v, float) else "text", "value": v}
+
+    def post(url, json, headers, timeout):
+        assert url == "https://base-yo.turso.io/v2/pipeline" and headers == {"Authorization": "Bearer clave"}
+        stmt = json["requests"][0]["stmt"]
+        r = requests.Response()
+        r.status_code = 200
+        try:
+            c = con.execute(stmt["sql"], [valor(a) for a in stmt["args"]])
+            filas = c.fetchall()
+            res = {"type": "ok", "response": {"type": "execute", "result": {
+                "cols": [{"name": d[0]} for d in c.description or []], "rows": [[celda(v) for v in f] for f in filas],
+                "affected_row_count": max(c.rowcount, 0)}}}
+        except sqlite3.Error as e:
+            res = {"type": "error", "error": {"message": str(e)}}
+        r._content = _json.dumps({"results": [res, {"type": "ok"}]}).encode()
+        return r
+
+    monkeypatch.setattr(turso.requests, "post", post)
+    monkeypatch.setattr(registro, "_turso_listo", set())
+    monkeypatch.setenv("TURSO_DATABASE_URL", "libsql://base-yo.turso.io")
+    monkeypatch.setenv("TURSO_AUTH_TOKEN", "clave")
+
+
+@pytest.fixture(autouse=True, params=["archivo", "turso"])
+def base_temporal(request, tmp_path, monkeypatch):
+    """Ningun test toca el historial real. Todo se prueba con los dos tipos de base."""
     monkeypatch.setattr(registro, "RUTA", str(tmp_path / "picks.db"))
+    monkeypatch.delenv("TURSO_DATABASE_URL", raising=False)
+    monkeypatch.delenv("TURSO_AUTH_TOKEN", raising=False)
+    if request.param == "turso":
+        turso_simulado(monkeypatch)
 
 
 def eq(t):
@@ -333,6 +378,10 @@ def test_anulado_no_cuenta(ligas):
 
 
 def test_fallo_al_guardar_no_impide_responder(ligas, monkeypatch, tmp_path):
+    def caido(*a, **k):
+        raise requests.ConnectionError("https://base-yo.turso.io clave")
+
+    monkeypatch.setattr(turso.requests, "post", caido)
     monkeypatch.setattr(registro, "RUTA", str(tmp_path / "no" / "existe.db"))
     assert "No pude guardar" in bot._guardar(_analisis(ligas))
 
@@ -355,7 +404,6 @@ def _pulsar(uid, accion, mensaje=500):
 def test_resumen_primero_y_ver_completo(ligas, monkeypatch):
     monkeypatch.setattr(datos, "get_todas_las_ligas", lambda: (ligas, []))
     monkeypatch.setattr(bot, "explicar", lambda a: explicar(a, lambda h: {}))
-    monkeypatch.setattr(bot, "_recordados", {})
     tg = TgFalso()
     bot.atender(tg, msg(1, "Arsenal vs Chelsea 1=2.10"), 1)
     corto = tg.enviados[0]
@@ -373,3 +421,16 @@ def test_resumen_primero_y_ver_completo(ligas, monkeypatch):
     assert all(f"<b>{i}. " in corto for i in (1, 2, 3)) and "valor" in corto
     bot.atender(tg, msg(1, "/ayuda"), 1)
     assert tg.boton is None
+
+
+def test_solo_recuerda_los_ultimos_mensajes(monkeypatch):
+    monkeypatch.setattr(registro, "MAX_MENSAJES", 2)
+    for i in (1, 2, 3):
+        registro.recordar_mensaje(i, f"completo {i}", f"corto {i}")
+    assert registro.mensaje_recordado(1) is None
+    assert registro.mensaje_recordado(3) == {"completo": "completo 3", "resumen": "corto 3"}
+
+
+def test_hora_en_render(monkeypatch):
+    monkeypatch.setenv("RENDER", "true")
+    assert partidos.fecha_local("2026-12-30T02:30:00Z") == "29/12/2026 20:30"

@@ -1,4 +1,7 @@
-"""Bot de Telegram. Arrancar con: venv\\Scripts\\python.exe bot.py"""
+"""
+Bot de Telegram. En Render lo pone en marcha la web (webhook.py).
+Para probarlo en local: venv\\Scripts\\python.exe bot.py
+"""
 import logging
 import os
 import sqlite3
@@ -20,7 +23,6 @@ log = logging.getLogger("bot")
 
 EV_SOSPECHOSO = 0.20
 CADA_CUANTO = 3600       # segundos entre revisiones de resultados
-MAX_RECORDADOS = 200     # analisis cuyo boton sigue funcionando
 MUESTRA_MINIMA = 100     # picks cerrados para sacar conclusiones
 
 COMANDOS = [
@@ -71,7 +73,6 @@ def _boton(texto, accion):
 
 BOTON_RESUMIR = _boton("📝 Resumir", "resumen")
 BOTON_COMPLETO = _boton("📖 Ver completo", "completo")
-_recordados = {}  # id del mensaje -> {"completo": html, "resumen": html}
 
 
 def _linea_equipo(h, donde):
@@ -187,7 +188,11 @@ def _pulsar_boton(tg, q, usuario):
     if (q.get("from") or {}).get("id") != usuario or (m.get("chat") or {}).get("type") != "private":
         log.warning("Botón ignorado: no viene del usuario autorizado")
         return
-    versiones = _recordados.get(m["message_id"])
+    try:
+        versiones = registro.mensaje_recordado(m["message_id"])
+    except sqlite3.Error:
+        log.exception("No pude leer el análisis guardado")
+        versiones = None
     accion = q.get("data")
     if not versiones or accion not in versiones:
         tg.llamar("answerCallbackQuery", callback_query_id=q["id"], show_alert=True,
@@ -228,9 +233,10 @@ def atender(tg, update, usuario):
         tg.enviar(chat, respuesta)
         return
     enviado = tg.enviar(chat, corta, BOTON_COMPLETO)
-    _recordados[enviado["message_id"]] = {"completo": respuesta, "resumen": corta}
-    if len(_recordados) > MAX_RECORDADOS:
-        del _recordados[next(iter(_recordados))]
+    try:
+        registro.recordar_mensaje(enviado["message_id"], respuesta, corta)
+    except sqlite3.Error:
+        log.exception("No pude guardar el análisis: su botón no funcionará")
 
 
 def configuracion():
@@ -262,6 +268,8 @@ def main():
         log.info("Conectado como @%s. Ctrl+C para parar.", tg.llamar("getMe")["username"])
     except ErrorTelegram as e:
         sys.exit(f"No pude conectar con Telegram: {e}")
+    if tg.llamar("getWebhookInfo")["url"]:
+        sys.exit("El bot ya está funcionando en Render: no hace falta abrirlo aquí.")
     try:
         tg.llamar("setMyCommands", commands=COMANDOS)
     except ErrorTelegram as e:

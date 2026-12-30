@@ -1,15 +1,28 @@
-"""Registro de picks en SQLite: guarda, rellena resultados y resume el historial."""
+"""
+Registro de picks en SQLite (picks.db) o en Turso si esta configurado: guarda, rellena
+resultados y resume el historial. Tambien recuerda los analisis para el boton del bot.
+"""
 import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 import datos
+import turso
 from modelo import VERSION, goles_90
 from picks import valor_esperado
 
 RUTA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "picks.db")
 DURACION = timedelta(minutes=110)  # antes de esto no se pregunta por el resultado
+
+MAX_MENSAJES = 200  # analisis cuyo boton sigue funcionando
+
+ESQUEMA_MENSAJES = """
+CREATE TABLE IF NOT EXISTS mensajes (
+    mensaje_id INTEGER PRIMARY KEY,
+    completo TEXT NOT NULL,
+    resumen TEXT NOT NULL
+)"""
 
 ESQUEMA = """
 CREATE TABLE IF NOT EXISTS picks (
@@ -35,13 +48,32 @@ CREATE TABLE IF NOT EXISTS picks (
 )"""
 
 
-@contextmanager
+_turso_listo = set()  # bases de Turso cuyas tablas ya se crearon en este proceso
+
+
 def _abrir():
+    return _abrir_turso() if turso.activo() else _abrir_archivo()
+
+
+@contextmanager
+def _abrir_turso():
+    con = turso.Conexion()
+    url = os.environ["TURSO_DATABASE_URL"]
+    if url not in _turso_listo:
+        con.execute(ESQUEMA)
+        con.execute(ESQUEMA_MENSAJES)
+        _turso_listo.add(url)
+    yield con
+
+
+@contextmanager
+def _abrir_archivo():
     con = sqlite3.connect(RUTA, timeout=10)
     con.row_factory = sqlite3.Row
     try:
         with con:  # confirma, o deshace si hay error
             con.execute(ESQUEMA)
+            con.execute(ESQUEMA_MENSAJES)
             yield con
     finally:
         con.close()
@@ -153,3 +185,18 @@ def historial(ultimos=6):
         "con_valor": _resumir([f for f in cerrados if f["cuota"] and f["valor_esperado"] > 0]),
         "ultimos": cerrados[:ultimos],
     }
+
+
+def recordar_mensaje(mensaje_id, completo, resumen):
+    with _abrir() as con:
+        con.execute("INSERT OR REPLACE INTO mensajes (mensaje_id, completo, resumen) VALUES (?, ?, ?)",
+                    (mensaje_id, completo, resumen))
+        con.execute("DELETE FROM mensajes WHERE mensaje_id NOT IN "
+                    "(SELECT mensaje_id FROM mensajes ORDER BY mensaje_id DESC LIMIT ?)", (MAX_MENSAJES,))
+
+
+def mensaje_recordado(mensaje_id):
+    """{'completo': html, 'resumen': html} o None."""
+    with _abrir() as con:
+        f = con.execute("SELECT completo, resumen FROM mensajes WHERE mensaje_id = ?", (mensaje_id,)).fetchone()
+    return dict(f) if f else None
