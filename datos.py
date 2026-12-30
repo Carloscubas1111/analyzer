@@ -123,3 +123,13 @@ def get_partidos(ids):
         except (requests.RequestException, ValueError, KeyError):
             return None
     return partidos
+
+
+def get_partidos_entre(desde, hasta):
+    """Partidos de todas las LIGAS entre dos fechas UTC (AAAA-MM-DD). None si la API falla."""
+    try:
+        r = requests.get(f"{FD_BASE}/matches", headers=FD_HEADERS, timeout=20,
+                         params={"competitions": ",".join(LIGAS), "dateFrom": desde, "dateTo": hasta})
+        return r.json()["matches"] if r.status_code == 200 else None
+    except (requests.RequestException, ValueError, KeyError):
+        return None

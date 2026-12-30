@@ -1,5 +1,6 @@
 """Tests sin red: python -m pytest tests"""
 import json as _json
+from datetime import datetime, timezone
 import os
 import sqlite3
 import sys
@@ -434,3 +435,61 @@ def test_solo_recuerda_los_ultimos_mensajes(monkeypatch):
 def test_hora_en_render(monkeypatch):
     monkeypatch.setenv("RENDER", "true")
     assert partidos.fecha_local("2026-12-30T02:30:00Z") == "29/12/2026 20:30"
+
+
+# --- /hoy ---
+def _de_hoy(id_, cuando, liga_="PL", estado="TIMED", g=(None, None), l=PL[0], v=PL[1]):
+    return {"id": id_, "utcDate": cuando, "status": estado, "competition": {"code": liga_}, "homeTeam": eq(l),
+            "awayTeam": eq(v), "score": {"fullTime": {"home": g[0], "away": g[1]}}}
+
+
+@pytest.fixture
+def dia(monkeypatch):
+    """29/12 a las 20:00 en Centroamerica, que en UTC ya es dia 30."""
+    monkeypatch.setenv("RENDER", "true")
+
+    def con(matches):
+        monkeypatch.setattr(datos, "get_partidos_entre", lambda a, b: matches)
+        return bot.partidos_de_hoy(datetime(2026, 12, 30, 2, 0, tzinfo=timezone.utc))
+    return con
+
+
+def test_hoy_usa_el_dia_local(dia):
+    html, botones = dia([
+        _de_hoy(1, "2026-12-29T15:00:00Z", estado="FINISHED", g=(2, 1)), _de_hoy(2, "2026-12-30T03:30:00Z"),
+        _de_hoy(3, "2026-12-30T19:30:00Z", l=PL[2]), _de_hoy(4, "2026-12-30T03:00:00Z", "ELC", l=PL[3]),
+        _de_hoy(5, "2026-12-30T03:00:00Z", "CL", l=(None, None, None))])
+    assert "Partidos de hoy" in html and "martes 29/12" in html
+    assert "Arsenal 2-1 Chelsea (final)" in html and "21:30 Arsenal vs Chelsea" in html
+    assert "Man City" not in html and "Man United" not in html  # mañana y otra liga
+    assert "Por definir" in html
+    assert [f[0]["callback_data"] for f in botones["inline_keyboard"]] == ["p:2"]
+
+
+def test_hoy_sin_partidos(dia):
+    html, botones = dia([_de_hoy(3, "2026-12-31T19:30:00Z"), _de_hoy(6, "2027-01-02T19:30:00Z", l=PL[2])])
+    assert "Hoy no hay partidos" in html and "jueves 31/12" in html and len(botones["inline_keyboard"]) == 1
+    assert dia([])[1] is None and "próximos 7 días" in dia([])[0]
+    assert "no responde" in dia(None)[0]
+
+
+def test_hoy_limita_los_botones(dia):
+    html, botones = dia([_de_hoy(i, "2026-12-30T03:30:00Z") for i in range(70)])
+    assert len(botones["inline_keyboard"]) == bot.MAX_BOTONES and "Solo caben" in html and len(html) < 4096
+
+
+def test_tocar_un_partido_lo_analiza(ligas, monkeypatch):
+    ligas["PL"][-1]["id"] = 900
+    monkeypatch.setattr(datos, "get_todas_las_ligas", lambda: (ligas, []))
+    monkeypatch.setattr(datos, "get_partidos_entre", lambda a, b: [])
+    monkeypatch.setattr(bot, "explicar", lambda a: explicar(a, lambda h: {}))
+    tg = TgFalso()
+    bot.atender(tg, _pulsar(2, "p:900"), 1)  # otro usuario
+    assert tg.enviados == []
+    bot.atender(tg, _pulsar(1, "p:900"), 1)
+    assert "Arsenal FC vs Chelsea FC" in tg.enviados[0] and "Picks guardados" in tg.enviados[0]
+    assert tg.boton == bot.BOTON_COMPLETO
+    bot.atender(tg, _pulsar(1, "p:12345"), 1)
+    assert "No pude cargar" in tg.enviados[1]
+    bot.atender(tg, msg(1, "/partidoshoy"), 1)
+    assert "próximos 7 días" in tg.enviados[2]
