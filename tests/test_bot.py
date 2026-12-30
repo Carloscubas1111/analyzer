@@ -3,6 +3,7 @@ import json as _json
 from datetime import datetime, timezone
 import os
 import sqlite3
+import threading
 import sys
 
 import pytest
@@ -463,7 +464,7 @@ def test_hoy_usa_el_dia_local(dia):
     assert "Arsenal 2-1 Chelsea (final)" in html and "21:30 Arsenal vs Chelsea" in html
     assert "Man City" not in html and "Man United" not in html  # mañana y otra liga
     assert "Por definir" in html
-    assert [f[0]["callback_data"] for f in botones["inline_keyboard"]] == ["p:2"]
+    assert [f[0]["callback_data"] for f in botones["inline_keyboard"]] == ["p:PL:2"]
 
 
 def test_hoy_sin_partidos(dia):
@@ -544,3 +545,34 @@ def test_lista_de_amigos(monkeypatch):
         assert bot.permitidos("1") == ids
     monkeypatch.delenv("TELEGRAM_AMIGOS")
     assert bot.permitidos("1") == {1}
+
+
+# --- descargas ---
+def test_una_liga_colgada_no_para_a_las_demas(monkeypatch):
+    fin = threading.Event()
+    monkeypatch.setattr(datos, "MAX_DESCARGA", 0.3)
+    monkeypatch.setattr(datos, "_descargando", {c: threading.Lock() for c in datos.LIGAS})
+    monkeypatch.setattr(datos, "_get_temporada", lambda c: fin.wait(10) and None if c == "SA" else [c])
+    try:
+        ligas, fallidas = datos.get_todas_las_ligas()
+        assert fallidas == ["SA"] and list(ligas) == [c for c in datos.LIGAS if c != "SA"]
+        assert datos.get_todas_las_ligas(["PL"]) == ({"PL": ["PL"]}, [])
+    finally:
+        fin.set()
+
+
+def test_el_boton_solo_descarga_su_liga(ligas, monkeypatch):
+    ligas["PL"][-1]["id"] = 900
+    pedidas = []
+
+    def descargar(codigos=tuple(datos.LIGAS)):
+        pedidas.append(list(codigos))
+        return {c: ligas[c] for c in codigos if c in ligas}, []
+
+    monkeypatch.setattr(datos, "get_todas_las_ligas", descargar)
+    monkeypatch.setattr(bot, "explicar", lambda a: explicar(a, lambda h: {}))
+    tg = TgFalso()
+    bot.atender(tg, _pulsar(1, "p:PL:900"), {1})
+    assert "Arsenal FC vs Chelsea FC" in tg.enviados[0] and pedidas == [["PL"], ["PL"]]
+    bot.atender(tg, _pulsar(1, "p:XX:900"), {1})  # liga inventada: no es un partido
+    assert len(tg.enviados) == 1

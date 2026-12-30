@@ -1,8 +1,8 @@
 """Acceso a football-data.org. Lo comparten la web (app.py) y el bot (bot.py)."""
 import os
+import threading
 import time
 import requests
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from dotenv import load_dotenv
 
@@ -84,6 +84,8 @@ def build_team_matches(matches):
 
 _cache_completa = {}
 TTL_COMPLETA = 3600
+MAX_DESCARGA = 40  # segundos para el conjunto de las ligas
+_descargando = {c: threading.Lock() for c in LIGAS}  # que dos usuarios no pidan la misma liga a la vez
 
 
 def _get_temporada(codigo):
@@ -102,12 +104,27 @@ def _get_temporada(codigo):
     return matches
 
 
-def get_todas_las_ligas():
-    """({codigo: partidos}, [codigos que fallaron]). Una consulta por liga y hora."""
-    with ThreadPoolExecutor(4) as ex:
-        resultado = dict(zip(LIGAS, ex.map(_get_temporada, LIGAS)))
-    ligas = {c: m for c, m in resultado.items() if m is not None}
-    return ligas, [c for c in LIGAS if c not in ligas]
+def get_todas_las_ligas(codigos=tuple(LIGAS)):
+    """
+    ({codigo: partidos}, [codigos que fallaron]). Una consulta por liga y hora.
+    La liga que no llega en MAX_DESCARGA cuenta como fallida: el timeout de requests no cubre
+    todos los casos, y una descarga colgada no debe parar a las demas.
+    """
+    resultado = {}
+
+    def descargar(codigo):
+        with _descargando[codigo]:
+            resultado[codigo] = _get_temporada(codigo)
+
+    hilos = [threading.Thread(target=descargar, args=(c,), daemon=True) for c in codigos]
+    for h in hilos:
+        h.start()
+    fin = time.monotonic() + MAX_DESCARGA
+    for h in hilos:
+        h.join(max(0, fin - time.monotonic()))
+    recibidas = dict(resultado)
+    ligas = {c: recibidas[c] for c in codigos if recibidas.get(c) is not None}
+    return ligas, [c for c in codigos if c not in ligas]
 
 
 def get_partidos(ids):

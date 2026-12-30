@@ -172,7 +172,12 @@ def _guardar(a, usuario):
         return "⚠️ No pude guardar los picks en el registro."
 
 
-def responder(texto, usuario):
+def _cargar(liga):
+    """Solo esa liga si se sabe cual es; si no, todas."""
+    return datos.get_todas_las_ligas([liga]) if liga else datos.get_todas_las_ligas()
+
+
+def responder(texto, usuario, liga=None):
     """Texto del usuario -> (respuesta en HTML, version corta o None si no es un analisis)."""
     if texto.split()[0].split("@")[0].lower() == "/historial":
         actualizado = registro.actualizar_resultados() is not None
@@ -181,7 +186,7 @@ def responder(texto, usuario):
         return escape(AYUDA), None
     try:
         e1, e2, cuotas = interpretar(texto)
-        ligas, fallidas = datos.get_todas_las_ligas()
+        ligas, fallidas = _cargar(liga)
         if not ligas:
             raise ErrorConsulta(SIN_DATOS)
         partido = resolver(e1, e2, ligas, fallidas)
@@ -224,7 +229,7 @@ def partidos_de_hoy(ahora=None):
             if m["status"] in PENDIENTE:
                 lineas.append(f"{hora} {local} vs {visitante}")
                 if m["homeTeam"].get("name") and m["awayTeam"].get("name"):
-                    filas.append([{"text": f"{hora} {local} vs {visitante}", "callback_data": f"p:{m['id']}"}])
+                    filas.append([{"text": f"{hora} {local} vs {visitante}", "callback_data": f"p:{codigo}:{m['id']}"}])
             else:
                 g = m["score"]["fullTime"]
                 marcador = f"{g['home']}-{g['away']}" if g["home"] is not None else "vs"
@@ -237,9 +242,9 @@ def partidos_de_hoy(ahora=None):
     return "\n\n".join(partes), {"inline_keyboard": filas[:MAX_BOTONES]} if filas else None
 
 
-def _texto_del_partido(partido_id):
+def _texto_del_partido(partido_id, liga=None):
     """'Local vs Visitante' con los nombres oficiales, o None si no aparece."""
-    ligas, _ = datos.get_todas_las_ligas()
+    ligas, _ = _cargar(liga)
     for matches in ligas.values():
         for m in matches:
             if m["id"] == partido_id:
@@ -260,12 +265,14 @@ def _pulsar_boton(tg, q, permitidos):
         log.warning("Botón ignorado: no viene de un usuario autorizado")
         return
     accion = q.get("data") or ""
-    if accion.startswith("p:") and accion[2:].isdigit():
+    tipo, _, partido = accion.partition(":")
+    liga, _, partido = partido.rpartition(":")  # los botones antiguos no llevan la liga
+    if tipo == "p" and partido.isdigit() and (not liga or liga in datos.LIGAS):
         try:
             tg.llamar("answerCallbackQuery", callback_query_id=q["id"], text="Analizando…")
         except ErrorTelegram:
             pass
-        _contestar(tg, m["chat"]["id"], lambda: _responder_partido(int(accion[2:]), usuario))
+        _contestar(tg, m["chat"]["id"], lambda: _responder_partido(int(partido), usuario, liga))
         return
     try:
         versiones = registro.mensaje_recordado(m["message_id"])
@@ -284,9 +291,9 @@ def _pulsar_boton(tg, q, permitidos):
               BOTON_COMPLETO if accion == "resumen" else BOTON_RESUMIR)
 
 
-def _responder_partido(partido_id, usuario):
-    texto = _texto_del_partido(partido_id)
-    return responder(texto, usuario) if texto else (escape("No pude cargar ese partido. " + SIN_DATOS), None)
+def _responder_partido(partido_id, usuario, liga=None):
+    texto = _texto_del_partido(partido_id, liga)
+    return responder(texto, usuario, liga) if texto else (escape("No pude cargar ese partido. " + SIN_DATOS), None)
 
 
 def _contestar(tg, chat, calcular):

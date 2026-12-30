@@ -10,7 +10,7 @@ import logging
 import os
 import threading
 import time
-from collections import deque
+from collections import defaultdict, deque
 
 from flask import request
 
@@ -18,11 +18,13 @@ import bot
 import turso
 
 log = logging.getLogger("webhook")
-_turno = threading.Lock()   # un mensaje cada vez
+_turnos = defaultdict(threading.Lock)  # cada usuario, un mensaje cada vez; no espera a los demas
+_candado = threading.Lock()  # para _turnos y _vistos
+_revisando = threading.Lock()
 _vistos = deque(maxlen=200)  # Telegram repite un mensaje si tardamos en contestar
 _proxima_revision = 0.0
 _esperando = {}  # update_id -> chat de los mensajes autorizados aun sin terminar
-LIMITE = 120     # segundos; las consultas ya tienen sus propios limites, mas cortos
+LIMITE = 100     # segundos; las consultas ya tienen sus propios limites, mas cortos
 
 
 def secreto(token):
@@ -47,7 +49,8 @@ def _desatascar(token):
         tg = bot.Telegram(token)
         for chat in {c for c in list(_esperando.values()) if c}:
             try:
-                tg.enviar(chat, "⚠️ Me he quedado atascado y me estoy reiniciando. Repite tu mensaje en un minuto.")
+                tg.llamar("sendMessage", espera=5, chat_id=chat,
+                          text="⚠️ Me he quedado atascado y me estoy reiniciando. Repite tu mensaje en un minuto.")
             except bot.ErrorTelegram as e:
                 log.error("No pude avisar: %s", e)
     finally:
@@ -56,9 +59,15 @@ def _desatascar(token):
 
 def procesar(tg, update, usuarios, token):
     uid = update.get("update_id")
-    _esperando[uid] = _chat(update, usuarios)
+    chat = _chat(update, usuarios)
+    with _candado:
+        if uid in _vistos:
+            return
+        _vistos.append(uid)
+        turno = _turnos[chat]
+    _esperando[uid] = chat
     try:
-        with _turno:
+        with turno:
             vigilante = threading.Timer(LIMITE, _desatascar, (token,))
             vigilante.daemon = True
             vigilante.start()
@@ -70,22 +79,27 @@ def procesar(tg, update, usuarios, token):
                 log.info("Mensaje %s terminado en %.1f s", uid, time.monotonic() - inicio)
     finally:
         _esperando.pop(uid, None)
+    _revisar()
 
 
 def _atender(tg, update, usuarios):
-    global _proxima_revision
-    if update.get("update_id") in _vistos:
-        return
-    _vistos.append(update.get("update_id"))
     try:
         bot.atender(tg, update, usuarios)
     except bot.ErrorTelegram as e:
         log.error("No pude responder: %s", e)
     except Exception:
         log.exception("Error al atender un mensaje")
-    if time.monotonic() >= _proxima_revision:
-        _proxima_revision = time.monotonic() + bot.CADA_CUANTO
-        bot.revisar_resultados()
+
+
+def _revisar():
+    """Resultados pendientes, como mucho una vez cada CADA_CUANTO y sin hacer esperar a nadie."""
+    global _proxima_revision
+    if time.monotonic() >= _proxima_revision and _revisando.acquire(blocking=False):
+        try:
+            _proxima_revision = time.monotonic() + bot.CADA_CUANTO
+            bot.revisar_resultados()
+        finally:
+            _revisando.release()
 
 
 def _avisar_a_telegram(tg, url, token):
@@ -130,5 +144,15 @@ def registrar(app):
         threading.Thread(target=procesar, args=(tg, update, usuarios, token), daemon=True).start()
         return "", 200
 
-    threading.Thread(target=_avisar_a_telegram, args=(tg, base.rstrip("/") + "/telegram", token), daemon=True).start()
+    avisado = threading.Lock()
+
+    # Render carga la app y despues copia el proceso (gunicorn --preload). Un hilo abierto durante la
+    # copia puede dejar bloqueos sin fin en el proceso nuevo, asi que se espera a la primera peticion
+    # (Render hace una al arrancar).
+    @app.before_request
+    def avisar_una_vez():
+        if avisado.acquire(blocking=False):
+            threading.Thread(target=_avisar_a_telegram, args=(tg, base.rstrip("/") + "/telegram", token),
+                             daemon=True).start()
+
     return True
