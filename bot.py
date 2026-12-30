@@ -162,9 +162,9 @@ def formatear_historial(h, actualizado):
     return "\n\n".join(partes)
 
 
-def _guardar(a):
+def _guardar(a, usuario):
     try:
-        if registro.guardar(a):
+        if registro.guardar(a, usuario):
             return "💾 Picks guardados. /historial"
         return "No guardado: no hay un partido pendiente con ese local y visitante."
     except sqlite3.Error:
@@ -172,11 +172,11 @@ def _guardar(a):
         return "⚠️ No pude guardar los picks en el registro."
 
 
-def responder(texto):
+def responder(texto, usuario):
     """Texto del usuario -> (respuesta en HTML, version corta o None si no es un analisis)."""
     if texto.split()[0].split("@")[0].lower() == "/historial":
         actualizado = registro.actualizar_resultados() is not None
-        return formatear_historial(registro.historial(), actualizado), None
+        return formatear_historial(registro.historial(usuario), actualizado), None
     if texto.startswith("/"):
         return escape(AYUDA), None
     try:
@@ -188,7 +188,7 @@ def responder(texto):
         a = analizar(partido, ligas[partido["liga"]], cuotas)
     except ErrorConsulta as e:
         return escape(str(e)), None
-    nota = _guardar(a)
+    nota = _guardar(a, usuario)
     return formatear(a, explicar(a), nota), formatear_corto(a, nota)
 
 
@@ -247,10 +247,17 @@ def _texto_del_partido(partido_id):
     return None
 
 
-def _pulsar_boton(tg, q, usuario):
+def _autorizado(de, m, permitidos):
+    """ID del usuario si esta permitido y escribe en privado; si no, None."""
+    uid = (de or {}).get("id")
+    return uid if uid in permitidos and (m.get("chat") or {}).get("type") == "private" else None
+
+
+def _pulsar_boton(tg, q, permitidos):
     m = q.get("message") or {}
-    if (q.get("from") or {}).get("id") != usuario or (m.get("chat") or {}).get("type") != "private":
-        log.warning("Botón ignorado: no viene del usuario autorizado")
+    usuario = _autorizado(q.get("from"), m, permitidos)
+    if usuario is None:
+        log.warning("Botón ignorado: no viene de un usuario autorizado")
         return
     accion = q.get("data") or ""
     if accion.startswith("p:") and accion[2:].isdigit():
@@ -258,7 +265,7 @@ def _pulsar_boton(tg, q, usuario):
             tg.llamar("answerCallbackQuery", callback_query_id=q["id"], text="Analizando…")
         except ErrorTelegram:
             pass
-        _contestar(tg, m["chat"]["id"], lambda: _responder_partido(int(accion[2:])))
+        _contestar(tg, m["chat"]["id"], lambda: _responder_partido(int(accion[2:]), usuario))
         return
     try:
         versiones = registro.mensaje_recordado(m["message_id"])
@@ -277,9 +284,9 @@ def _pulsar_boton(tg, q, usuario):
               BOTON_COMPLETO if accion == "resumen" else BOTON_RESUMIR)
 
 
-def _responder_partido(partido_id):
+def _responder_partido(partido_id, usuario):
     texto = _texto_del_partido(partido_id)
-    return responder(texto) if texto else (escape("No pude cargar ese partido. " + SIN_DATOS), None)
+    return responder(texto, usuario) if texto else (escape("No pude cargar ese partido. " + SIN_DATOS), None)
 
 
 def _contestar(tg, chat, calcular):
@@ -304,13 +311,15 @@ def _contestar(tg, chat, calcular):
         log.exception("No pude guardar el análisis: su botón no funcionará")
 
 
-def atender(tg, update, usuario):
+def atender(tg, update, permitidos):
+    """permitidos: IDs de Telegram a los que se contesta."""
     if "callback_query" in update:
-        _pulsar_boton(tg, update["callback_query"], usuario)
+        _pulsar_boton(tg, update["callback_query"], permitidos)
         return
     m = update.get("message") or {}
-    if (m.get("from") or {}).get("id") != usuario or (m.get("chat") or {}).get("type") != "private":
-        log.warning("Mensaje ignorado: no viene del usuario autorizado")
+    usuario = _autorizado(m.get("from"), m, permitidos)
+    if usuario is None:
+        log.warning("Mensaje ignorado: no viene de un usuario autorizado")
         return
     chat = m["chat"]["id"]
     texto = (m.get("text") or "").strip()
@@ -320,7 +329,19 @@ def atender(tg, update, usuario):
     if texto.split()[0].split("@")[0].lower() in ("/hoy", "/partidos", "/partidoshoy"):
         tg.enviar(chat, *partidos_de_hoy())
         return
-    _contestar(tg, chat, lambda: responder(texto))
+    _contestar(tg, chat, lambda: responder(texto, usuario))
+
+
+def permitidos(dueno):
+    """El dueño y los amigos de TELEGRAM_AMIGOS (IDs separados por comas)."""
+    ids = {int(dueno)}
+    for x in (os.getenv("TELEGRAM_AMIGOS") or "").replace(";", ",").split(","):
+        x = x.strip()
+        if x.isascii() and x.isdigit():
+            ids.add(int(x))
+        elif x:
+            log.warning("TELEGRAM_AMIGOS tiene un valor que no es un número de usuario: se ignora")
+    return ids
 
 
 def configuracion():
@@ -330,7 +351,7 @@ def configuracion():
         sys.exit("Falta TELEGRAM_BOT_TOKEN en .env")
     if not usuario.isdigit():
         sys.exit("TELEGRAM_USER_ID en .env debe ser tu número de usuario, no tu @nombre")
-    return token, int(usuario)
+    return token, permitidos(usuario)
 
 
 def revisar_resultados():
@@ -346,7 +367,7 @@ def revisar_resultados():
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
-    token, usuario = configuracion()
+    token, usuarios = configuracion()
     tg = Telegram(token)
     try:
         log.info("Conectado como @%s. Ctrl+C para parar.", tg.llamar("getMe")["username"])
@@ -373,7 +394,7 @@ def main():
         for u in updates:
             offset = u["update_id"] + 1
             try:
-                atender(tg, u, usuario)
+                atender(tg, u, usuarios)
             except ErrorTelegram as e:
                 log.error("No pude responder: %s", e)
 

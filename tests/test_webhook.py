@@ -24,6 +24,7 @@ def web(monkeypatch):
     for k, v in VARIABLES.items():
         monkeypatch.setenv(k, v)
     monkeypatch.delenv("IS_PULL_REQUEST", raising=False)
+    monkeypatch.delenv("TELEGRAM_AMIGOS", raising=False)
     llamadas, atendidos = [], []
     monkeypatch.setattr(webhook.threading, "Thread", HiloInmediato)
     monkeypatch.setattr(webhook.time, "sleep", lambda s: None)
@@ -40,13 +41,14 @@ def enviar(app, cuerpo, clave=webhook.secreto("tok")):
                                   headers={"X-Telegram-Bot-Api-Secret-Token": clave}).status_code
 
 
-def test_se_activa_y_atiende(web):
+def test_se_activa_y_atiende(web, monkeypatch):
     app, llamadas, atendidos = web
+    monkeypatch.setenv("TELEGRAM_AMIGOS", "2")
     assert webhook.registrar(app)
     assert llamadas[0][0] == "setWebhook" and llamadas[0][1]["url"] == "https://x.onrender.com/telegram"
     assert enviar(app, {"update_id": 5}) == 200
     assert enviar(app, {"update_id": 5}) == 200  # repetido por Telegram
-    assert atendidos == [(5, 1)]
+    assert atendidos == [(5, {1, 2})]
 
 
 def test_rechaza_a_quien_no_es_telegram(web):

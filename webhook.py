@@ -1,6 +1,7 @@
 """
 Bot dentro de la web (Render): Telegram llama a /telegram con cada mensaje.
 Se activa solo en Render y si estan TELEGRAM_BOT_TOKEN, TELEGRAM_USER_ID y las claves de Turso.
+TELEGRAM_AMIGOS es opcional: IDs de otras personas que pueden usarlo.
 """
 import hashlib
 import hmac
@@ -26,14 +27,14 @@ def secreto(token):
     return hmac.new(token.encode(), b"webhook", hashlib.sha256).hexdigest()
 
 
-def procesar(tg, update, usuario):
+def procesar(tg, update, usuarios):
     global _proxima_revision
     with _turno:
         if update.get("update_id") in _vistos:
             return
         _vistos.append(update.get("update_id"))
         try:
-            bot.atender(tg, update, usuario)
+            bot.atender(tg, update, usuarios)
         except bot.ErrorTelegram as e:
             log.error("No pude responder: %s", e)
         except Exception:
@@ -70,6 +71,8 @@ def registrar(app):
                     "o TURSO_AUTH_TOKEN")
         return False
     tg = bot.Telegram(token)
+    usuarios = bot.permitidos(usuario)
+    log.info("Usuarios permitidos: %d", len(usuarios))
 
     @app.route("/telegram", methods=["POST"])
     def telegram():
@@ -80,7 +83,7 @@ def registrar(app):
         if not isinstance(update, dict):
             return "", 400
         # Se contesta ya a Telegram y se analiza aparte
-        threading.Thread(target=procesar, args=(tg, update, int(usuario)), daemon=True).start()
+        threading.Thread(target=procesar, args=(tg, update, usuarios), daemon=True).start()
         return "", 200
 
     threading.Thread(target=_avisar_a_telegram, args=(tg, base.rstrip("/") + "/telegram", token), daemon=True).start()
