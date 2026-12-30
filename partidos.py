@@ -170,7 +170,11 @@ def resolver(texto1, texto2, ligas, fallidas=()):
             "proximo": proximo[2] if proximo else None, "avisos": avisos}
 
 
-def fecha_local(utc):
+def a_hora_local(utc):
     # Render funciona en hora UTC: alli se usa la de Centroamerica (UTC-6, sin horario de verano)
     zona = timezone(timedelta(hours=-6)) if os.getenv("RENDER") else None
-    return datetime.fromisoformat(utc.replace("Z", "+00:00")).astimezone(zona).strftime("%d/%m/%Y %H:%M")
+    return datetime.fromisoformat(utc.replace("Z", "+00:00")).astimezone(zona)
+
+
+def fecha_local(utc):
+    return a_hora_local(utc).strftime("%d/%m/%Y %H:%M")

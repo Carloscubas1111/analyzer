@@ -7,6 +7,7 @@ import os
 import sqlite3
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from html import escape
 
 import requests
@@ -15,7 +16,7 @@ from dotenv import load_dotenv
 import datos
 import registro
 from explicacion import explicar, porque_corto
-from partidos import FORMATO, ErrorConsulta, fecha_local, interpretar, resolver
+from partidos import FORMATO, ErrorConsulta, a_hora_local, fecha_local, interpretar, resolver
 from picks import analizar
 
 load_dotenv()
@@ -25,7 +26,15 @@ EV_SOSPECHOSO = 0.20
 CADA_CUANTO = 3600       # segundos entre revisiones de resultados
 MUESTRA_MINIMA = 100     # picks cerrados para sacar conclusiones
 
+SIN_DATOS = "football-data.org no responde o se alcanzó su límite por minuto. Prueba de nuevo en un minuto."
+MAX_BOTONES = 60         # Telegram admite 100 por mensaje
+PENDIENTE = ("SCHEDULED", "TIMED")
+ESTADOS = {"IN_PLAY": "en juego", "PAUSED": "descanso", "FINISHED": "final", "POSTPONED": "aplazado",
+           "CANCELLED": "cancelado", "SUSPENDED": "suspendido", "AWARDED": "decidido sin jugar"}
+DIAS = ("lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo")
+
 COMANDOS = [
+    {"command": "hoy", "description": "Partidos de hoy, para analizar con un toque"},
     {"command": "historial", "description": "Cómo van los picks guardados"},
     {"command": "ayuda", "description": "Cómo pedir un partido y poner cuotas"},
 ]
@@ -33,6 +42,7 @@ COMANDOS = [
 AYUDA = ("Envíame un partido y te doy un pick de 1X2, uno de ambos anotan (BTTS) y uno de Over/Under 2.5.\n\n"
          f"{FORMATO}\n\n"
          "El primer equipo es el local. Puedes dar solo algunas cuotas.\n"
+         "/hoy muestra los partidos de hoy, con un botón para analizar cada uno.\n"
          "/historial muestra cómo van los picks guardados.\n"
          "Ligas: " + ", ".join(datos.LIGAS.values()) + ".")
 
@@ -173,8 +183,7 @@ def responder(texto):
         e1, e2, cuotas = interpretar(texto)
         ligas, fallidas = datos.get_todas_las_ligas()
         if not ligas:
-            raise ErrorConsulta("football-data.org no responde o se alcanzó su límite por minuto. "
-                                "Prueba de nuevo en un minuto.")
+            raise ErrorConsulta(SIN_DATOS)
         partido = resolver(e1, e2, ligas, fallidas)
         a = analizar(partido, ligas[partido["liga"]], cuotas)
     except ErrorConsulta as e:
@@ -183,17 +192,79 @@ def responder(texto):
     return formatear(a, explicar(a), nota), formatear_corto(a, nota)
 
 
+def _corto(equipo):
+    return equipo.get("shortName") or equipo.get("name") or "Por definir"
+
+
+def partidos_de_hoy(ahora=None):
+    """(HTML, botones). Si hoy no hay partidos, los del siguiente dia que tenga."""
+    ahora = ahora or datetime.now(timezone.utc)
+    # En UTC-6 el dia local acaba a las 06:00 UTC del siguiente: se pide de sobra y se filtra
+    todos = datos.get_partidos_entre((ahora - timedelta(days=1)).strftime("%Y-%m-%d"),
+                                     (ahora + timedelta(days=7)).strftime("%Y-%m-%d"))
+    if todos is None:
+        return escape(SIN_DATOS), None
+    hoy = a_hora_local(ahora.isoformat()).date()
+    por_dia = {}
+    for m in todos:
+        if m["competition"]["code"] in datos.LIGAS:
+            por_dia.setdefault(a_hora_local(m["utcDate"]).date(), []).append(m)
+    dia = min((d for d in por_dia if d >= hoy), default=None)
+    if dia is None:
+        return "No hay partidos de tus ligas en los próximos 7 días.", None
+    fecha = f"{DIAS[dia.weekday()]} {dia:%d/%m}"
+    partes = [f"📅 <b>Partidos de hoy</b>, {fecha}" if dia == hoy
+              else f"Hoy no hay partidos de tus ligas.\n📅 <b>Los próximos</b>: {fecha}"]
+    filas = []
+    for codigo, liga in datos.LIGAS.items():
+        lineas = []
+        for m in sorted((m for m in por_dia[dia] if m["competition"]["code"] == codigo), key=lambda m: m["utcDate"]):
+            hora = a_hora_local(m["utcDate"]).strftime("%H:%M")
+            local, visitante = _corto(m["homeTeam"]), _corto(m["awayTeam"])
+            if m["status"] in PENDIENTE:
+                lineas.append(f"{hora} {local} vs {visitante}")
+                if m["homeTeam"].get("name") and m["awayTeam"].get("name"):
+                    filas.append([{"text": f"{hora} {local} vs {visitante}", "callback_data": f"p:{m['id']}"}])
+            else:
+                g = m["score"]["fullTime"]
+                marcador = f"{g['home']}-{g['away']}" if g["home"] is not None else "vs"
+                lineas.append(f"{local} {marcador} {visitante} ({ESTADOS.get(m['status'], m['status'].lower())})")
+        if lineas:
+            partes.append(f"<b>{escape(liga)}</b>\n" + escape("\n".join(lineas)))
+    if filas:
+        partes.append("Toca un partido para analizarlo." if len(filas) <= MAX_BOTONES else
+                      f"Toca un partido para analizarlo. Solo caben {MAX_BOTONES} botones: el resto, escríbemelo.")
+    return "\n\n".join(partes), {"inline_keyboard": filas[:MAX_BOTONES]} if filas else None
+
+
+def _texto_del_partido(partido_id):
+    """'Local vs Visitante' con los nombres oficiales, o None si no aparece."""
+    ligas, _ = datos.get_todas_las_ligas()
+    for matches in ligas.values():
+        for m in matches:
+            if m["id"] == partido_id:
+                return f"{m['homeTeam']['name']} vs {m['awayTeam']['name']}"
+    return None
+
+
 def _pulsar_boton(tg, q, usuario):
     m = q.get("message") or {}
     if (q.get("from") or {}).get("id") != usuario or (m.get("chat") or {}).get("type") != "private":
         log.warning("Botón ignorado: no viene del usuario autorizado")
+        return
+    accion = q.get("data") or ""
+    if accion.startswith("p:") and accion[2:].isdigit():
+        try:
+            tg.llamar("answerCallbackQuery", callback_query_id=q["id"], text="Analizando…")
+        except ErrorTelegram:
+            pass
+        _contestar(tg, m["chat"]["id"], lambda: _responder_partido(int(accion[2:])))
         return
     try:
         versiones = registro.mensaje_recordado(m["message_id"])
     except sqlite3.Error:
         log.exception("No pude leer el análisis guardado")
         versiones = None
-    accion = q.get("data")
     if not versiones or accion not in versiones:
         tg.llamar("answerCallbackQuery", callback_query_id=q["id"], show_alert=True,
                   text="Ya no tengo ese análisis. Vuelve a escribirme el partido.")
@@ -204,6 +275,33 @@ def _pulsar_boton(tg, q, usuario):
         pass  # la pulsacion caduco, pero el mensaje aun se puede editar
     tg.editar(m["chat"]["id"], m["message_id"], versiones[accion],
               BOTON_COMPLETO if accion == "resumen" else BOTON_RESUMIR)
+
+
+def _responder_partido(partido_id):
+    texto = _texto_del_partido(partido_id)
+    return responder(texto) if texto else (escape("No pude cargar ese partido. " + SIN_DATOS), None)
+
+
+def _contestar(tg, chat, calcular):
+    """Ejecuta calcular() -> (html, corta) y envia el resultado, con su boton si es un analisis."""
+    try:
+        tg.llamar("sendChatAction", chat_id=chat, action="typing")
+    except ErrorTelegram:
+        pass  # es solo cosmetico
+    try:
+        respuesta, corta = calcular()
+    except Exception:
+        log.exception("Error al analizar")
+        respuesta = "Ha fallado el análisis por un error interno. El detalle está en los registros del bot."
+        corta = None
+    if corta is None:
+        tg.enviar(chat, respuesta)
+        return
+    enviado = tg.enviar(chat, corta, BOTON_COMPLETO)
+    try:
+        registro.recordar_mensaje(enviado["message_id"], respuesta, corta)
+    except sqlite3.Error:
+        log.exception("No pude guardar el análisis: su botón no funcionará")
 
 
 def atender(tg, update, usuario):
@@ -219,24 +317,10 @@ def atender(tg, update, usuario):
     if not texto:
         tg.enviar(chat, escape("Solo entiendo texto.\n\n" + FORMATO))
         return
-    try:
-        tg.llamar("sendChatAction", chat_id=chat, action="typing")
-    except ErrorTelegram:
-        pass  # es solo cosmetico
-    try:
-        respuesta, corta = responder(texto)
-    except Exception:
-        log.exception("Error al analizar")
-        respuesta = "Ha fallado el análisis por un error interno. El detalle está en la consola del bot."
-        corta = None
-    if corta is None:
-        tg.enviar(chat, respuesta)
+    if texto.split()[0].split("@")[0].lower() in ("/hoy", "/partidos", "/partidoshoy"):
+        tg.enviar(chat, *partidos_de_hoy())
         return
-    enviado = tg.enviar(chat, corta, BOTON_COMPLETO)
-    try:
-        registro.recordar_mensaje(enviado["message_id"], respuesta, corta)
-    except sqlite3.Error:
-        log.exception("No pude guardar el análisis: su botón no funcionará")
+    _contestar(tg, chat, lambda: responder(texto))
 
 
 def configuracion():
