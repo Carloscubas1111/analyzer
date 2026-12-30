@@ -211,7 +211,7 @@ def test_forma_reciente_bien_contada(ligas):
 
 # --- bot ---
 def pedir(texto):
-    return bot.responder(texto)[0]
+    return bot.responder(texto, 1)[0]
 
 
 class TgFalso:
@@ -237,9 +237,9 @@ def msg(uid, texto="/start", tipo="private"):
 def test_solo_responde_al_usuario():
     tg = TgFalso()
     for u in (msg(2), msg(1, tipo="group"), {"update_id": 1}, {"update_id": 1, "message": {"chat": {"id": 1}}}):
-        bot.atender(tg, u, 1)
+        bot.atender(tg, u, {1})
     assert tg.enviados == []
-    bot.atender(tg, msg(1), 1)
+    bot.atender(tg, msg(1), {1})
     assert len(tg.enviados) == 1
 
 
@@ -258,8 +258,8 @@ def test_respuesta_completa(ligas, monkeypatch):
 
 def test_error_interno_no_tumba_el_bot(monkeypatch):
     tg = TgFalso()
-    monkeypatch.setattr(bot, "responder", lambda t: 1 / 0)
-    bot.atender(tg, msg(1, "a vs b"), 1)
+    monkeypatch.setattr(bot, "responder", lambda t, u: 1 / 0)
+    bot.atender(tg, msg(1, "a vs b"), {1})
     assert "error interno" in tg.enviados[0]
 
 
@@ -312,7 +312,7 @@ def _analisis(ligas, cuotas=None, **cambios):
 
 def _filas():
     with registro._abrir() as con:
-        return [dict(f) for f in con.execute("SELECT * FROM picks ORDER BY id")]
+        return [dict(f) for f in con.execute("SELECT * FROM picks_usuario ORDER BY id")]
 
 
 def _jugado(gl, gv, estado="FINISHED"):
@@ -322,24 +322,24 @@ def _jugado(gl, gv, estado="FINISHED"):
 
 def _empezar():
     with registro._abrir() as con:
-        con.execute("UPDATE picks SET fecha_partido = '2026-01-01T00:00:00Z'")
+        con.execute("UPDATE picks_usuario SET fecha_partido = '2026-01-01T00:00:00Z'")
 
 
 def test_guardar_no_duplica_y_conserva_la_cuota(ligas):
-    assert registro.guardar(_analisis(ligas, {"1": 2.0}))
-    assert registro.guardar(_analisis(ligas))
+    assert registro.guardar(_analisis(ligas, {"1": 2.0}), 1)
+    assert registro.guardar(_analisis(ligas), 1)
     f = _filas()
     assert len(f) == 3 and all(x["modelo"] == modelo.VERSION and x["fuente"] == "goles" for x in f)
     uno = next(x for x in f if x["clave"] == "1")
     assert uno["cuota"] == 2.0 and uno["valor_esperado"] == pytest.approx(uno["probabilidad"] / 50 - 1)
-    registro.guardar(_analisis(ligas, {"1": 1.5}))
+    registro.guardar(_analisis(ligas, {"1": 1.5}), 1)
     assert next(x for x in _filas() if x["clave"] == "1")["cuota"] == 1.5
 
 
 def test_no_guarda_partidos_empezados_ni_hipoteticos(ligas):
-    assert not registro.guardar(_analisis(ligas, status="IN_PLAY"))
-    assert not registro.guardar(_analisis(ligas, utcDate="2026-01-01T00:00:00Z"))
-    assert not registro.guardar({**_analisis(ligas), "proximo": None})
+    assert not registro.guardar(_analisis(ligas, status="IN_PLAY"), 1)
+    assert not registro.guardar(_analisis(ligas, utcDate="2026-01-01T00:00:00Z"), 1)
+    assert not registro.guardar({**_analisis(ligas), "proximo": None}, 1)
     assert _filas() == []
 
 
@@ -350,30 +350,30 @@ def test_acierta(gl, gv, ganan):
 
 
 def test_resultados_e_historial(ligas):
-    registro.guardar(_analisis(ligas, {"1": 2.0, "over": 1.5, "under": 1.5}))
+    registro.guardar(_analisis(ligas, {"1": 2.0, "over": 1.5, "under": 1.5}), 1)
     assert registro.actualizar_resultados(_jugado(9, 9)) == 0  # aun no se ha jugado
     _empezar()
     assert registro.actualizar_resultados(lambda ids: None) is None
     assert registro.actualizar_resultados(_jugado(None, None, "POSTPONED")) == 0
-    assert registro.historial()["pendientes"] == 3
+    assert registro.historial(1)["pendientes"] == 3
     assert registro.actualizar_resultados(_jugado(3, 0)) == 3
     assert registro.actualizar_resultados(_jugado(0, 3)) == 0  # ya cerrado: no cambia
-    t = registro.historial()["total"]
+    t = registro.historial(1)["total"]
     esperado = sum((x["cuota"] - 1) if x["resultado"] == "ganado" else -1 for x in _filas() if x["cuota"])
     assert t["n"] == 3 and t["con_cuota"] == 2 and t["beneficio"] == pytest.approx(esperado)
     # una consulta tardia no reescribe un pick cerrado
     antes = _filas()
-    registro.guardar(_analisis(ligas, {"1": 9.0}))
+    registro.guardar(_analisis(ligas, {"1": 9.0}), 1)
     assert _filas() == antes
-    r = bot.formatear_historial(registro.historial(), True)
+    r = bot.formatear_historial(registro.historial(1), True)
     assert "Arsenal FC 3-0 Chelsea FC" in r and "sobre todo suerte" in r
 
 
 def test_anulado_no_cuenta(ligas):
-    registro.guardar(_analisis(ligas, {"1": 2.0}))
+    registro.guardar(_analisis(ligas, {"1": 2.0}), 1)
     _empezar()
     assert registro.actualizar_resultados(_jugado(None, None, "CANCELLED")) == 3
-    h = registro.historial()
+    h = registro.historial(1)
     assert h["anulados"] == 3 and h["total"]["n"] == 0
     assert "Aún no hay" in pedir("/historial@mibot")
 
@@ -384,7 +384,7 @@ def test_fallo_al_guardar_no_impide_responder(ligas, monkeypatch, tmp_path):
 
     monkeypatch.setattr(turso.requests, "post", caido)
     monkeypatch.setattr(registro, "RUTA", str(tmp_path / "no" / "existe.db"))
-    assert "No pude guardar" in bot._guardar(_analisis(ligas))
+    assert "No pude guardar" in bot._guardar(_analisis(ligas), 1)
 
 
 def test_dixon_coles(monkeypatch):
@@ -406,21 +406,21 @@ def test_resumen_primero_y_ver_completo(ligas, monkeypatch):
     monkeypatch.setattr(datos, "get_todas_las_ligas", lambda: (ligas, []))
     monkeypatch.setattr(bot, "explicar", lambda a: explicar(a, lambda h: {}))
     tg = TgFalso()
-    bot.atender(tg, msg(1, "Arsenal vs Chelsea 1=2.10"), 1)
+    bot.atender(tg, msg(1, "Arsenal vs Chelsea 1=2.10"), {1})
     corto = tg.enviados[0]
     assert tg.boton == bot.BOTON_COMPLETO
-    bot.atender(tg, _pulsar(2, "resumen"), 1)  # otro usuario
-    bot.atender(tg, _pulsar(1, "resumen", 999), 1)  # mensaje de antes de reiniciar
-    bot.atender(tg, _pulsar(1, "otra"), 1)
+    bot.atender(tg, _pulsar(2, "resumen"), {1})  # otro usuario
+    bot.atender(tg, _pulsar(1, "resumen", 999), {1})  # mensaje de antes de reiniciar
+    bot.atender(tg, _pulsar(1, "otra"), {1})
     assert tg.editados == []
-    bot.atender(tg, _pulsar(1, "completo"), 1)
-    bot.atender(tg, _pulsar(1, "resumen"), 1)
+    bot.atender(tg, _pulsar(1, "completo"), {1})
+    bot.atender(tg, _pulsar(1, "resumen"), {1})
     (_, completo, b1), (_, vuelta, b2) = tg.editados
     assert len(corto) < len(completo) / 2 and vuelta == corto
     assert (b1, b2) == (bot.BOTON_RESUMIR, bot.BOTON_COMPLETO)
     assert "Picks guardados" in corto and "Picks guardados" in completo
     assert all(f"<b>{i}. " in corto for i in (1, 2, 3)) and "valor" in corto
-    bot.atender(tg, msg(1, "/ayuda"), 1)
+    bot.atender(tg, msg(1, "/ayuda"), {1})
     assert tg.boton is None
 
 
@@ -484,12 +484,63 @@ def test_tocar_un_partido_lo_analiza(ligas, monkeypatch):
     monkeypatch.setattr(datos, "get_partidos_entre", lambda a, b: [])
     monkeypatch.setattr(bot, "explicar", lambda a: explicar(a, lambda h: {}))
     tg = TgFalso()
-    bot.atender(tg, _pulsar(2, "p:900"), 1)  # otro usuario
+    bot.atender(tg, _pulsar(2, "p:900"), {1})  # otro usuario
     assert tg.enviados == []
-    bot.atender(tg, _pulsar(1, "p:900"), 1)
+    bot.atender(tg, _pulsar(1, "p:900"), {1})
     assert "Arsenal FC vs Chelsea FC" in tg.enviados[0] and "Picks guardados" in tg.enviados[0]
     assert tg.boton == bot.BOTON_COMPLETO
-    bot.atender(tg, _pulsar(1, "p:12345"), 1)
+    bot.atender(tg, _pulsar(1, "p:12345"), {1})
     assert "No pude cargar" in tg.enviados[1]
-    bot.atender(tg, msg(1, "/partidoshoy"), 1)
+    bot.atender(tg, msg(1, "/partidoshoy"), {1})
     assert "próximos 7 días" in tg.enviados[2]
+
+
+# --- amigos ---
+def test_cada_usuario_tiene_su_historial(ligas, monkeypatch):
+    monkeypatch.setattr(datos, "get_todas_las_ligas", lambda: (ligas, []))
+    monkeypatch.setattr(datos, "get_partidos", lambda ids: [])
+    monkeypatch.setattr(bot, "explicar", lambda a: explicar(a, lambda h: {}))
+    tg = TgFalso()
+    bot.atender(tg, msg(1, "Arsenal vs Chelsea 1=2.10"), {1, 2})
+    bot.atender(tg, msg(2, "/historial"), {1, 2})
+    assert "Pendientes: 0" in tg.enviados[-1]
+    bot.atender(tg, msg(2, "Arsenal vs Chelsea 1=3"), {1, 2})
+    bot.atender(tg, msg(3, "Arsenal vs Chelsea 1=4"), {1, 2})  # no autorizado
+    assert len(tg.enviados) == 3
+    assert {(f["usuario"], f["cuota"]) for f in _filas() if f["clave"] == "1"} == {(1, 2.10), (2, 3.0)}
+    assert [registro.historial(u)["pendientes"] for u in (1, 2, 3)] == [3, 3, 0]
+
+
+def test_el_resultado_llega_a_todos(ligas):
+    registro.guardar(_analisis(ligas), 1)
+    registro.guardar(_analisis(ligas), 2)
+    _empezar()
+    assert registro.actualizar_resultados(_jugado(3, 0)) == 6
+    assert registro.historial(1)["total"] == registro.historial(2)["total"]
+    assert registro.historial(1)["total"]["n"] == 3
+
+
+def test_los_picks_antiguos_pasan_al_dueno(ligas, monkeypatch):
+    monkeypatch.setenv("TELEGRAM_USER_ID", "1")
+    registro.guardar(_analisis(ligas, {"1": 2.0}), 1)
+    antes = _filas()
+    with registro._abrir() as con:  # deja la base como estaba antes de haber varios usuarios
+        con.execute(registro.ESQUEMA.replace("picks_usuario", "picks").replace("    usuario INTEGER NOT NULL,\n", "")
+                    .replace("UNIQUE (usuario, ", "UNIQUE ("))
+        con.execute(f"INSERT INTO picks ({registro.COLUMNAS}) SELECT {registro.COLUMNAS} FROM picks_usuario")
+        con.execute("DROP TABLE picks_usuario")
+    for _ in range(2):  # el segundo arranque no duplica
+        registro._turso_listo.clear()
+        assert _filas() == antes
+    registro.guardar(_analisis(ligas, {"1": 5.0}), 1)
+    registro._turso_listo.clear()
+    assert next(f for f in _filas() if f["clave"] == "1")["cuota"] == 5.0  # lo antiguo no pisa lo nuevo
+    assert registro.historial(2)["pendientes"] == 0
+
+
+def test_lista_de_amigos(monkeypatch):
+    for valor, ids in (("", {1}), ("2, 3,", {1, 2, 3}), ("@ana,2;x", {1, 2}), ("1", {1})):
+        monkeypatch.setenv("TELEGRAM_AMIGOS", valor)
+        assert bot.permitidos("1") == ids
+    monkeypatch.delenv("TELEGRAM_AMIGOS")
+    assert bot.permitidos("1") == {1}
