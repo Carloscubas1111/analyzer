@@ -40,6 +40,7 @@ def web(monkeypatch):
     monkeypatch.setattr(webhook.threading, "Thread", HiloInmediato)
     monkeypatch.setattr(webhook.threading, "Timer", RelojParado)
     monkeypatch.setattr(webhook, "_esperando", {})
+    monkeypatch.setattr(webhook, "_turnos", webhook.defaultdict(webhook.threading.Lock))
     monkeypatch.setattr(webhook.time, "sleep", lambda s: None)
     monkeypatch.setattr(webhook, "_vistos", webhook.deque(maxlen=200))
     monkeypatch.setattr(bot.Telegram, "llamar", lambda self, m, **k: llamadas.append((m, k)))
@@ -58,6 +59,10 @@ def test_se_activa_y_atiende(web, monkeypatch):
     app, llamadas, atendidos = web
     monkeypatch.setenv("TELEGRAM_AMIGOS", "2")
     assert webhook.registrar(app)
+    assert llamadas == []  # nada de hilos ni red antes de que Render copie el proceso
+    app.test_client().get("/")
+    app.test_client().get("/")
+    assert [m for m, _ in llamadas] == ["setWebhook", "setMyCommands"]
     assert llamadas[0][0] == "setWebhook" and llamadas[0][1]["url"] == "https://x.onrender.com/telegram"
     assert enviar(app, {"update_id": 5}) == 200
     assert enviar(app, {"update_id": 5}) == 200  # repetido por Telegram
@@ -98,7 +103,7 @@ def test_un_atasco_avisa_y_reinicia(web, monkeypatch, capfd):
     assert sorted(k["chat_id"] for _, k in llamadas) == [1, 2]  # una vez a cada uno
     assert "test_un_atasco_avisa_y_reinicia" in capfd.readouterr().err  # dice donde estaba
     llamadas.clear()
-    monkeypatch.setattr(bot.Telegram, "enviar", lambda *a: 1 / 0)
+    monkeypatch.setattr(bot.Telegram, "llamar", lambda *a, **k: 1 / 0)
     with pytest.raises(ZeroDivisionError):
         webhook._desatascar("tok")
     assert salidas == [1, 1]  # aunque falle el aviso, reinicia
@@ -112,3 +117,12 @@ def test_solo_se_avisa_a_autorizados_y_no_queda_nadie_en_espera(web, monkeypatch
     enviar(app, {"update_id": 20, "message": {"from": {"id": 1}}})
     enviar(app, {"update_id": 21, "callback_query": {"from": {"id": 99}}})
     assert vistos == [{20: 1}, {21: None}] and webhook._esperando == {}
+
+
+def test_un_usuario_atascado_no_bloquea_a_otro(web, monkeypatch):
+    app, _, atendidos = web
+    monkeypatch.setenv("TELEGRAM_AMIGOS", "2")
+    webhook.registrar(app)
+    webhook._turnos[1].acquire()  # el usuario 1 tiene un mensaje a medias
+    assert enviar(app, {"update_id": 30, "message": {"from": {"id": 2}}}) == 200
+    assert [u for u, _ in atendidos] == [30]
