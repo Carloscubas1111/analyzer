@@ -14,6 +14,17 @@ VARIABLES = {"RENDER": "true", "RENDER_EXTERNAL_URL": "https://x.onrender.com", 
              "TELEGRAM_USER_ID": "1", "TURSO_DATABASE_URL": "libsql://a.turso.io", "TURSO_AUTH_TOKEN": "c"}
 
 
+class RelojParado:
+    """Timer que nunca salta."""
+    def __init__(self, *a):
+        pass
+
+    def start(self):
+        pass
+
+    cancel = start
+
+
 class HiloInmediato:
     def __init__(self, target, args, daemon):
         self.start = lambda: target(*args)
@@ -27,6 +38,8 @@ def web(monkeypatch):
     monkeypatch.delenv("TELEGRAM_AMIGOS", raising=False)
     llamadas, atendidos = [], []
     monkeypatch.setattr(webhook.threading, "Thread", HiloInmediato)
+    monkeypatch.setattr(webhook.threading, "Timer", RelojParado)
+    monkeypatch.setattr(webhook, "_esperando", {})
     monkeypatch.setattr(webhook.time, "sleep", lambda s: None)
     monkeypatch.setattr(webhook, "_vistos", webhook.deque(maxlen=200))
     monkeypatch.setattr(bot.Telegram, "llamar", lambda self, m, **k: llamadas.append((m, k)))
@@ -73,3 +86,29 @@ def test_un_error_no_tumba_la_web(web, monkeypatch):
     webhook.registrar(app)
     monkeypatch.setattr(bot, "atender", lambda *a: 1 / 0)
     assert enviar(app, {"update_id": 8}) == 200
+
+
+def test_un_atasco_avisa_y_reinicia(web, monkeypatch, capfd):
+    _, llamadas, _ = web
+    salidas = []
+    monkeypatch.setattr(webhook.os, "_exit", salidas.append)
+    webhook._esperando.update({10: 1, 11: 2, 12: 2, 13: None})
+    webhook._desatascar("tok")
+    assert salidas == [1]
+    assert sorted(k["chat_id"] for _, k in llamadas) == [1, 2]  # una vez a cada uno
+    assert "test_un_atasco_avisa_y_reinicia" in capfd.readouterr().err  # dice donde estaba
+    llamadas.clear()
+    monkeypatch.setattr(bot.Telegram, "enviar", lambda *a: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        webhook._desatascar("tok")
+    assert salidas == [1, 1]  # aunque falle el aviso, reinicia
+
+
+def test_solo_se_avisa_a_autorizados_y_no_queda_nadie_en_espera(web, monkeypatch):
+    app, _, _ = web
+    webhook.registrar(app)
+    vistos = []
+    monkeypatch.setattr(bot, "atender", lambda *a: vistos.append(dict(webhook._esperando)) or 1 / 0)
+    enviar(app, {"update_id": 20, "message": {"from": {"id": 1}}})
+    enviar(app, {"update_id": 21, "callback_query": {"from": {"id": 99}}})
+    assert vistos == [{20: 1}, {21: None}] and webhook._esperando == {}

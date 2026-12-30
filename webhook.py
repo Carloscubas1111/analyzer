@@ -3,6 +3,7 @@ Bot dentro de la web (Render): Telegram llama a /telegram con cada mensaje.
 Se activa solo en Render y si estan TELEGRAM_BOT_TOKEN, TELEGRAM_USER_ID y las claves de Turso.
 TELEGRAM_AMIGOS es opcional: IDs de otras personas que pueden usarlo.
 """
+import faulthandler
 import hashlib
 import hmac
 import logging
@@ -20,6 +21,8 @@ log = logging.getLogger("webhook")
 _turno = threading.Lock()   # un mensaje cada vez
 _vistos = deque(maxlen=200)  # Telegram repite un mensaje si tardamos en contestar
 _proxima_revision = 0.0
+_esperando = {}  # update_id -> chat de los mensajes autorizados aun sin terminar
+LIMITE = 120     # segundos; las consultas ya tienen sus propios limites, mas cortos
 
 
 def secreto(token):
@@ -27,21 +30,62 @@ def secreto(token):
     return hmac.new(token.encode(), b"webhook", hashlib.sha256).hexdigest()
 
 
-def procesar(tg, update, usuarios):
+def _chat(update, usuarios):
+    q = update.get("callback_query") or update.get("message") or {}
+    uid = (q.get("from") or {}).get("id")
+    return uid if uid in usuarios else None  # en privado, el chat es el propio usuario
+
+
+def _desatascar(token):
+    """Un mensaje atascado bloquea a todos: deja en los registros donde esta y reinicia el proceso."""
+    ultimo_recurso = threading.Timer(20, os._exit, (1,))  # por si avisar tambien se atasca
+    ultimo_recurso.daemon = True
+    ultimo_recurso.start()
+    try:
+        log.error("Mensaje atascado mas de %d s. Reinicio el bot. Estaba en:", LIMITE)
+        faulthandler.dump_traceback(all_threads=True)
+        tg = bot.Telegram(token)
+        for chat in {c for c in list(_esperando.values()) if c}:
+            try:
+                tg.enviar(chat, "⚠️ Me he quedado atascado y me estoy reiniciando. Repite tu mensaje en un minuto.")
+            except bot.ErrorTelegram as e:
+                log.error("No pude avisar: %s", e)
+    finally:
+        os._exit(1)  # gunicorn arranca otro proceso
+
+
+def procesar(tg, update, usuarios, token):
+    uid = update.get("update_id")
+    _esperando[uid] = _chat(update, usuarios)
+    try:
+        with _turno:
+            vigilante = threading.Timer(LIMITE, _desatascar, (token,))
+            vigilante.daemon = True
+            vigilante.start()
+            inicio = time.monotonic()
+            try:
+                _atender(tg, update, usuarios)
+            finally:
+                vigilante.cancel()
+                log.info("Mensaje %s terminado en %.1f s", uid, time.monotonic() - inicio)
+    finally:
+        _esperando.pop(uid, None)
+
+
+def _atender(tg, update, usuarios):
     global _proxima_revision
-    with _turno:
-        if update.get("update_id") in _vistos:
-            return
-        _vistos.append(update.get("update_id"))
-        try:
-            bot.atender(tg, update, usuarios)
-        except bot.ErrorTelegram as e:
-            log.error("No pude responder: %s", e)
-        except Exception:
-            log.exception("Error al atender un mensaje")
-        if time.monotonic() >= _proxima_revision:
-            _proxima_revision = time.monotonic() + bot.CADA_CUANTO
-            bot.revisar_resultados()
+    if update.get("update_id") in _vistos:
+        return
+    _vistos.append(update.get("update_id"))
+    try:
+        bot.atender(tg, update, usuarios)
+    except bot.ErrorTelegram as e:
+        log.error("No pude responder: %s", e)
+    except Exception:
+        log.exception("Error al atender un mensaje")
+    if time.monotonic() >= _proxima_revision:
+        _proxima_revision = time.monotonic() + bot.CADA_CUANTO
+        bot.revisar_resultados()
 
 
 def _avisar_a_telegram(tg, url, token):
@@ -83,7 +127,7 @@ def registrar(app):
         if not isinstance(update, dict):
             return "", 400
         # Se contesta ya a Telegram y se analiza aparte
-        threading.Thread(target=procesar, args=(tg, update, usuarios), daemon=True).start()
+        threading.Thread(target=procesar, args=(tg, update, usuarios, token), daemon=True).start()
         return "", 200
 
     threading.Thread(target=_avisar_a_telegram, args=(tg, base.rstrip("/") + "/telegram", token), daemon=True).start()
